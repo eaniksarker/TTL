@@ -1,7 +1,5 @@
 package com.testlogger.app.ui.screens
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -504,20 +502,9 @@ fun SettingsScreen(
     contentPadding: PaddingValues = PaddingValues()
 ) {
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
     val glass = LocalGlassColors.current
     var on by remember { mutableStateOf(Prefs.alertOn(ctx)) }
     var lim by remember { mutableStateOf(format1(Prefs.alertLimit(ctx))) }
-    var msg by remember { mutableStateOf("") }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) scope.launch {
-            msg = try {
-                "Imported ${Backup.import(ctx, uri)} new test case(s)"
-            } catch (e: Exception) {
-                "Import failed: ${e.message}"
-            }
-        }
-    }
 
     Column(
         modifier = Modifier
@@ -533,7 +520,7 @@ fun SettingsScreen(
     ) {
         LiquidGlassSectionHeader(
             title = "Settings",
-            subtitle = "Appearance, thermal alerts & data backup",
+            subtitle = "Appearance, thermal alerts & app info",
             icon = Icons.Outlined.Tune,
             trailing = { TtlLogoBadge(size = 38.dp) }
         )
@@ -608,41 +595,6 @@ fun SettingsScreen(
             )
         }
 
-        LiquidGlassCard {
-            LiquidGlassSectionHeader(
-                title = "Backup & restore",
-                subtitle = "Export everything to one JSON file. Import merges and skips duplicates.",
-                icon = Icons.Outlined.CloudSync
-            )
-            Spacer(Modifier.height(12.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                LiquidGlassPrimaryButton(
-                    text = "EXPORT BACKUP (.json)",
-                    icon = Icons.Outlined.UploadFile,
-                    modifier = Modifier.testTag("export_backup_button"),
-                    onClick = {
-                        scope.launch {
-                            val f = Backup.export(ctx)
-                            Export.shareFile(ctx, f, "application/json", "Save backup")
-                        }
-                    }
-                )
-                LiquidGlassOutlinedButton(
-                    text = "IMPORT BACKUP",
-                    icon = Icons.Outlined.Download,
-                    modifier = Modifier.fillMaxWidth().testTag("import_backup_button"),
-                    onClick = { picker.launch(arrayOf("*/*")) }
-                )
-                if (msg.isNotEmpty()) {
-                    Text(
-                        text = msg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                }
-            }
-        }
-
         LiquidGlassCard(accentTint = MaterialTheme.colorScheme.primary) {
             LiquidGlassSectionHeader(
                 title = "About Developer",
@@ -679,21 +631,6 @@ fun SettingsScreen(
                     )
                 }
             }
-        }
-
-        LiquidGlassCard {
-            LiquidGlassSectionHeader(
-                title = "Technical Notes",
-                icon = Icons.Outlined.Info
-            )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "• CPU is logged as average CPU frequency (MHz); Android 8+ blocks real CPU % for apps, and some phones also block the frequency file.\n" +
-                    "• Network type / signal needs the Phone permission; WiFi signal is in dBm, cellular signal is a 0–4 level.\n" +
-                    "• Weather needs internet only to fetch; offline tests sync automatically later.",
-                style = MaterialTheme.typography.bodySmall,
-                color = glass.subtleText
-            )
         }
     }
 }
