@@ -717,8 +717,8 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
             else -> parsedTimeValue!!.toLong() * 60L
         }
     } else 0L
-    val isSubMinute = samplingMode == BatterySamplingMode.TIME && timeValid && totalTimeSeconds in 1L..59L
-    val needsExactAlarm = samplingMode == BatterySamplingMode.TIME && timeValid && totalTimeSeconds >= 60L
+    val needsExactAlarm = (samplingMode == BatterySamplingMode.TIME && timeValid) ||
+        samplingMode == BatterySamplingMode.PERCENT_DROP
 
     val parsedDropStep = dropStepInput.toIntOrNull()
     val dropValid = parsedDropStep != null && parsedDropStep in 1..50
@@ -1137,23 +1137,6 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
                                 style = MaterialTheme.typography.bodySmall,
                                 color = glass.danger
                             )
-                        } else if (isSubMinute) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Info,
-                                    contentDescription = null,
-                                    tint = glass.warning,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Text(
-                                    text = "Sub-minute intervals hold a wake lock and prevent deep CPU sleep.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = glass.warning
-                                )
-                            }
                         } else if (needsExactAlarm && !canExactAlarms) {
                             Row(
                                 modifier = Modifier
@@ -1166,7 +1149,7 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text(
-                                    text = "Allow Exact Alarms for accurate Doze wakeups.",
+                                    text = "Allow Exact Alarms for Doze-exempt AlarmClock wakeups.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.weight(1f)
@@ -1600,7 +1583,7 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
 
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = "Doze-exempt AlarmClock + 60s Watchdog active. Use the notification or button below to stop early.",
+                    text = "Pure Doze-exempt AlarmClock chaining active (fixed-grid). Use the notification or button below to stop early.",
                     style = MaterialTheme.typography.bodySmall,
                     color = glass.subtleText
                 )

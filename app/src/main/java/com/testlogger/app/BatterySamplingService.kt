@@ -20,7 +20,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
-import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -37,13 +36,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
 
 data class BatteryDiagnosticState(
     val serviceRunning: Boolean = false,
@@ -145,94 +142,124 @@ object BatteryDiagnostics {
     }
 }
 
-/** Lightweight persistent session state stored in SharedPreferences alongside Room for instant receiver/watchdog recovery. */
+/**
+ * Synchronous SharedPreferences state store for the pure AlarmManager.setAlarmClock() chain.
+ * Persists testStartWallTimeMs, intervalMs, sampleIndex, and isRunning using commit() so
+ * BroadcastReceiver wakeups always read consistent fixed-grid anchor values immediately.
+ */
 object BatterySessionStore {
     private const val PREFS = "battery_sampling_session"
+    private const val KEY_IS_RUNNING = "is_running"
     private const val KEY_RUN_ID = "active_run_id"
+    private const val KEY_START_WALL_MS = "test_start_wall_time_ms"
+    private const val KEY_INTERVAL_MS = "interval_ms"
+    private const val KEY_SAMPLE_INDEX = "sample_index"
     private const val KEY_MODE = "sampling_mode"
     private const val KEY_VALUE = "sampling_value"
     private const val KEY_UNIT = "sampling_unit"
-    private const val KEY_INTERVAL_MS = "interval_ms"
     private const val KEY_TARGET = "target_pct"
     private const val KEY_LAST_PCT = "last_logged_pct"
     private const val KEY_TEST_TYPE = "test_type"
-    private const val KEY_START_WALL_MS = "start_wall_ms"
-    private const val KEY_START_ELAPSED_MS = "start_elapsed_ms"
-    private const val KEY_START_ELAPSED_RUN_ID = "start_elapsed_run_id"
+
+    const val CHANGE_MODE_BACKUP_MS = 30_000L
 
     data class SessionSnapshot(
+        val isRunning: Boolean,
         val runId: Long,
-        val samplingMode: String,
+        val testStartWallTimeMs: Long,
         val intervalMs: Long,
-        val testType: String,
-        val startWallMs: Long
+        val sampleIndex: Long,
+        val samplingMode: String,
+        val testType: String
     )
 
-    fun save(ctx: Context, run: BatteryRun) {
+    @SuppressLint("ApplySharedPref")
+    fun startSession(ctx: Context, run: BatteryRun, initialSampleIndex: Long = 0L) {
         val intervalMs = if (run.samplingMode == BatterySamplingMode.TIME) {
-            run.intervalSeconds() * 1000L
+            (run.intervalSeconds() * 1000L).coerceAtLeast(1_000L)
         } else {
-            60_000L
+            CHANGE_MODE_BACKUP_MS
         }
         ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_IS_RUNNING, true)
             .putLong(KEY_RUN_ID, run.id)
+            .putLong(KEY_START_WALL_MS, run.startTime)
+            .putLong(KEY_INTERVAL_MS, intervalMs)
+            .putLong(KEY_SAMPLE_INDEX, initialSampleIndex.coerceAtLeast(0L))
             .putString(KEY_MODE, run.samplingMode)
             .putInt(KEY_VALUE, run.samplingValue)
             .putString(KEY_UNIT, run.samplingUnit)
-            .putLong(KEY_INTERVAL_MS, intervalMs)
             .putInt(KEY_TARGET, run.targetPct)
             .putInt(KEY_LAST_PCT, run.lastLoggedPct)
             .putString(KEY_TEST_TYPE, run.testType)
-            .putLong(KEY_START_WALL_MS, run.startTime)
-            .apply()
+            .commit()
     }
 
-    fun saveStartElapsed(ctx: Context, runId: Long, elapsedMs: Long) {
-        ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putLong(KEY_START_ELAPSED_RUN_ID, runId)
-            .putLong(KEY_START_ELAPSED_MS, elapsedMs)
-            .apply()
-    }
-
-    /**
-     * Resolves the monotonic SystemClock.elapsedRealtime() anchor for a run.
-     * Preserves the exact initial anchor across service revivals, and cleanly reconstructs it
-     * from wall-clock run.startTime if the device rebooted in between.
-     */
-    fun resolveStartElapsed(ctx: Context, run: BatteryRun): Long {
-        val sp = ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val savedRunId = sp.getLong(KEY_START_ELAPSED_RUN_ID, -1L)
-        val savedElapsed = sp.getLong(KEY_START_ELAPSED_MS, -1L)
-        val nowElapsed = SystemClock.elapsedRealtime()
-        if (savedRunId == run.id && savedElapsed in 1L..nowElapsed) {
-            return savedElapsed
+    /** Ensures session exists for a resumed run without resetting sampleIndex if already matching. */
+    @SuppressLint("ApplySharedPref")
+    fun ensureSession(ctx: Context, run: BatteryRun) {
+        val current = snapshot(ctx)
+        if (current != null && current.isRunning && current.runId == run.id) {
+            ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putInt(KEY_LAST_PCT, run.lastLoggedPct)
+                .commit()
+            return
         }
-        val wallAgeMs = (System.currentTimeMillis() - run.startTime).coerceAtLeast(0L)
-        val reconstructed = nowElapsed - wallAgeMs
-        saveStartElapsed(ctx, run.id, reconstructed)
-        return reconstructed
+        val intervalMs = if (run.samplingMode == BatterySamplingMode.TIME) {
+            (run.intervalSeconds() * 1000L).coerceAtLeast(1_000L)
+        } else {
+            CHANGE_MODE_BACKUP_MS
+        }
+        val elapsed = (System.currentTimeMillis() - run.startTime).coerceAtLeast(0L)
+        val reconstructedIndex = elapsed / intervalMs
+        startSession(ctx, run, initialSampleIndex = reconstructedIndex)
+    }
+
+    @SuppressLint("ApplySharedPref")
+    fun saveSampleIndex(ctx: Context, newIndex: Long) {
+        ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putLong(KEY_SAMPLE_INDEX, newIndex.coerceAtLeast(0L))
+            .commit()
+    }
+
+    fun updateLastLoggedPct(ctx: Context, pct: Int) {
+        ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putInt(KEY_LAST_PCT, pct)
+            .apply()
     }
 
     fun snapshot(ctx: Context): SessionSnapshot? {
         val sp = ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val running = sp.getBoolean(KEY_IS_RUNNING, false)
         val id = sp.getLong(KEY_RUN_ID, -1L)
-        if (id < 0L) return null
+        if (!running || id < 0L) return null
+        val startWall = sp.getLong(KEY_START_WALL_MS, System.currentTimeMillis())
+        val intervalMs = sp.getLong(KEY_INTERVAL_MS, CHANGE_MODE_BACKUP_MS).coerceAtLeast(1_000L)
+        val sampleIndex = sp.getLong(KEY_SAMPLE_INDEX, 0L).coerceAtLeast(0L)
         val mode = sp.getString(KEY_MODE, BatterySamplingMode.TIME) ?: BatterySamplingMode.TIME
-        val intervalMs = sp.getLong(KEY_INTERVAL_MS, 60_000L).coerceAtLeast(1_000L)
         val testType = sp.getString(KEY_TEST_TYPE, BatteryTestType.DISCHARGING) ?: BatteryTestType.DISCHARGING
-        val startWallMs = sp.getLong(KEY_START_WALL_MS, System.currentTimeMillis())
-        return SessionSnapshot(id, mode, intervalMs, testType, startWallMs)
+        return SessionSnapshot(
+            isRunning = running,
+            runId = id,
+            testStartWallTimeMs = startWall,
+            intervalMs = intervalMs,
+            sampleIndex = sampleIndex,
+            samplingMode = mode,
+            testType = testType
+        )
     }
 
     fun activeRunId(ctx: Context): Long {
-        return ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getLong(KEY_RUN_ID, -1L)
+        val sp = ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return if (sp.getBoolean(KEY_IS_RUNNING, false)) sp.getLong(KEY_RUN_ID, -1L) else -1L
     }
 
+    @SuppressLint("ApplySharedPref")
     fun clear(ctx: Context) {
         ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .clear()
-            .apply()
+            .putBoolean(KEY_IS_RUNNING, false)
+            .commit()
     }
 }
 
@@ -310,19 +337,20 @@ object BatteryPowerHelper {
 }
 
 /**
- * Schedules Doze-exempt wall-clock AlarmManager.setAlarmClock() alarms for both
- * battery sampling and the 60-second service watchdog.
+ * Pure AlarmManager.setAlarmClock() fixed-grid scheduler.
+ * Drives EVERY time-based battery sample (1s, 10s, minutes, hours) and the 30-second
+ * % Drop / % Gain backup check so Android exits Doze and low-power states without deferring delivery.
  */
 object BatteryAlarmScheduler {
     private const val TAG = "BatteryAlarmScheduler"
     private const val REQUEST_CODE_SHOW_APP = 4200
     private const val REQUEST_CODE_SAMPLE = 4201
-    private const val REQUEST_CODE_WATCHDOG = 4202
+    private const val LEGACY_REQUEST_CODE_WATCHDOG = 4202
 
     const val ACTION_BATTERY_ALARM_SAMPLE = "com.testlogger.app.ACTION_BATTERY_ALARM_SAMPLE"
-    const val ACTION_BATTERY_WATCHDOG = "com.testlogger.app.ACTION_BATTERY_WATCHDOG"
+    private const val LEGACY_ACTION_BATTERY_WATCHDOG = "com.testlogger.app.ACTION_BATTERY_WATCHDOG"
     const val EXTRA_RUN_ID = "battery_alarm_run_id"
-    const val WATCHDOG_INTERVAL_MS = 60_000L
+    const val EXTRA_SAMPLE_INDEX = "battery_alarm_sample_index"
 
     data class ScheduleResult(
         val scheduled: Boolean,
@@ -330,6 +358,34 @@ object BatteryAlarmScheduler {
         val usedAlarmClock: Boolean,
         val warning: String? = null
     )
+
+    data class FixedGridTarget(
+        val nextSampleIndex: Long,
+        val nextTriggerMs: Long
+    )
+
+    /**
+     * Computes the exact next fixed-grid trigger from [testStartWallTimeMs]:
+     *   nextTriggerMs = testStartWallTimeMs + ((sampleIndex + 1) * intervalMs)
+     * If a clock jump or severe OS delay pushes that slot into the past, advances to the
+     * next future fixed-grid multiple so cadence NEVER drifts off the original anchor.
+     */
+    fun computeNextFixedGridTarget(
+        testStartWallTimeMs: Long,
+        intervalMs: Long,
+        sampleIndex: Long,
+        nowWallMs: Long = System.currentTimeMillis()
+    ): FixedGridTarget {
+        val safeInterval = intervalMs.coerceAtLeast(1_000L)
+        var targetIndex = sampleIndex + 1L
+        var targetTriggerMs = testStartWallTimeMs + (targetIndex * safeInterval)
+        if (targetTriggerMs <= nowWallMs + 200L) {
+            val futureIndex = (((nowWallMs + 200L) - testStartWallTimeMs).coerceAtLeast(0L) / safeInterval) + 1L
+            targetIndex = maxOf(targetIndex, futureIndex)
+            targetTriggerMs = testStartWallTimeMs + (targetIndex * safeInterval)
+        }
+        return FixedGridTarget(nextSampleIndex = targetIndex, nextTriggerMs = targetTriggerMs)
+    }
 
     private fun showAppPendingIntent(ctx: Context): PendingIntent {
         val app = ctx.applicationContext
@@ -344,11 +400,12 @@ object BatteryAlarmScheduler {
         )
     }
 
-    private fun samplePendingIntent(ctx: Context, runId: Long): PendingIntent {
+    private fun samplePendingIntent(ctx: Context, runId: Long, targetSampleIndex: Long): PendingIntent {
         val app = ctx.applicationContext
         val intent = Intent(app, BatteryAlarmReceiver::class.java).apply {
             action = ACTION_BATTERY_ALARM_SAMPLE
             putExtra(EXTRA_RUN_ID, runId)
+            putExtra(EXTRA_SAMPLE_INDEX, targetSampleIndex)
         }
         return PendingIntent.getBroadcast(
             app,
@@ -358,72 +415,46 @@ object BatteryAlarmScheduler {
         )
     }
 
-    private fun watchdogPendingIntent(ctx: Context, runId: Long): PendingIntent {
-        val app = ctx.applicationContext
-        val intent = Intent(app, BatteryAlarmReceiver::class.java).apply {
-            action = ACTION_BATTERY_WATCHDOG
-            putExtra(EXTRA_RUN_ID, runId)
-        }
-        return PendingIntent.getBroadcast(
-            app,
-            REQUEST_CODE_WATCHDOG,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-    }
-
-    /**
-     * Computes the next exact fixed-grid wall-clock trigger timestamp anchored to [startWallMs].
-     * Prevents cumulative cadence drift (e.g. :12 -> :18) even if a wakeup fires late.
-     */
-    fun nextFixedGridWallMs(
-        startWallMs: Long,
-        intervalMs: Long,
-        nowWallMs: Long = System.currentTimeMillis()
-    ): Long {
-        val safeInterval = intervalMs.coerceAtLeast(1_000L)
-        if (nowWallMs < startWallMs) return startWallMs + safeInterval
-        val elapsed = nowWallMs - startWallMs
-        val nextIndex = (elapsed / safeInterval) + 1L
-        return startWallMs + nextIndex * safeInterval
-    }
-
-    fun scheduleSampleAlarm(ctx: Context, runId: Long, delayMs: Long, logToDiagnostics: Boolean = true): ScheduleResult {
-        val safeDelay = delayMs.coerceAtLeast(1_000L)
-        return scheduleSampleAlarmAt(ctx, runId, System.currentTimeMillis() + safeDelay, logToDiagnostics)
-    }
-
-    fun scheduleSampleAlarmAt(ctx: Context, runId: Long, triggerAtWallMs: Long, logToDiagnostics: Boolean = true): ScheduleResult {
+    fun scheduleAlarmClockAt(
+        ctx: Context,
+        runId: Long,
+        triggerAtWallMs: Long,
+        targetSampleIndex: Long = 0L,
+        logToDiagnostics: Boolean = true
+    ): ScheduleResult {
         val app = ctx.applicationContext
         val am = app.getSystemService(AlarmManager::class.java)
-        val safeTriggerWallMs = triggerAtWallMs.coerceAtLeast(System.currentTimeMillis() + 1_000L)
+        val safeTriggerWallMs = triggerAtWallMs.coerceAtLeast(System.currentTimeMillis() + 250L)
 
         if (am == null) {
-            val msg = "AlarmManager unavailable — falling back to held PARTIAL_WAKE_LOCK timer."
+            val msg = "AlarmManager unavailable — unable to schedule setAlarmClock()."
             Log.e(TAG, msg)
             if (logToDiagnostics) BatteryDiagnostics.logEvent(app, msg)
             return ScheduleResult(scheduled = false, triggerWallMs = safeTriggerWallMs, usedAlarmClock = false, warning = msg)
         }
 
-        val opPi = samplePendingIntent(app, runId)
+        val opPi = samplePendingIntent(app, runId, targetSampleIndex)
         return try {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()) {
                 val clockInfo = AlarmManager.AlarmClockInfo(safeTriggerWallMs, showAppPendingIntent(app))
                 am.setAlarmClock(clockInfo, opPi)
                 if (logToDiagnostics) {
-                    BatteryDiagnostics.logEvent(app, "Next alarm set for ${BatteryDiagnostics.formatHms(safeTriggerWallMs)} (AlarmClock)")
+                    BatteryDiagnostics.logEvent(
+                        app,
+                        "Next AlarmClock #$targetSampleIndex set for ${BatteryDiagnostics.formatHms(safeTriggerWallMs)}"
+                    )
                 }
                 ScheduleResult(scheduled = true, triggerWallMs = safeTriggerWallMs, usedAlarmClock = true)
             } else {
-                val warn = "Exact Alarms denied — using held PARTIAL_WAKE_LOCK timer in Foreground Service. Allow Exact Alarms for Deep-Doze AlarmClock wakeups."
+                val warn = "Exact Alarms permission is denied. Tap Allow so AlarmManager.setAlarmClock() can wake the device from Doze."
                 Log.w(TAG, warn)
-                if (logToDiagnostics) {
-                    BatteryDiagnostics.logEvent(app, "Exact Alarms denied — WakeLock fallback active (next ~${BatteryDiagnostics.formatHms(safeTriggerWallMs)})")
-                }
-                ScheduleResult(scheduled = false, triggerWallMs = safeTriggerWallMs, usedAlarmClock = false, warning = warn)
+                if (logToDiagnostics) BatteryDiagnostics.logEvent(app, warn)
+                // Best-effort non-exact fallback so nothing crashes, while prominently warning user
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, safeTriggerWallMs, opPi)
+                ScheduleResult(scheduled = true, triggerWallMs = safeTriggerWallMs, usedAlarmClock = false, warning = warn)
             }
         } catch (se: SecurityException) {
-            val warn = "Exact Alarm permission revoked — holding PARTIAL_WAKE_LOCK timer in Foreground Service."
+            val warn = "Exact Alarm permission revoked — allow Exact Alarms in Settings for Doze-exempt setAlarmClock()."
             Log.w(TAG, warn, se)
             if (logToDiagnostics) BatteryDiagnostics.logEvent(app, warn)
             ScheduleResult(scheduled = false, triggerWallMs = safeTriggerWallMs, usedAlarmClock = false, warning = warn)
@@ -435,32 +466,12 @@ object BatteryAlarmScheduler {
         }
     }
 
-    fun scheduleWatchdogAlarm(ctx: Context, runId: Long, delayMs: Long = WATCHDOG_INTERVAL_MS): Boolean {
-        val app = ctx.applicationContext
-        val am = app.getSystemService(AlarmManager::class.java) ?: return false
-        val triggerAtWallMs = System.currentTimeMillis() + delayMs.coerceAtLeast(15_000L)
-        val opPi = watchdogPendingIntent(app, runId)
-        return try {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || am.canScheduleExactAlarms()) {
-                val clockInfo = AlarmManager.AlarmClockInfo(triggerAtWallMs, showAppPendingIntent(app))
-                am.setAlarmClock(clockInfo, opPi)
-                true
-            } else {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtWallMs, opPi)
-                true
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Watchdog alarm scheduling failed: ${e.message}", e)
-            false
-        }
-    }
-
     fun cancelAll(ctx: Context) {
         val app = ctx.applicationContext
         val am = app.getSystemService(AlarmManager::class.java) ?: return
         listOf(
             REQUEST_CODE_SAMPLE to ACTION_BATTERY_ALARM_SAMPLE,
-            REQUEST_CODE_WATCHDOG to ACTION_BATTERY_WATCHDOG
+            LEGACY_REQUEST_CODE_WATCHDOG to LEGACY_ACTION_BATTERY_WATCHDOG
         ).forEach { (code, action) ->
             val intent = Intent(app, BatteryAlarmReceiver::class.java).setAction(action)
             val pi = PendingIntent.getBroadcast(
@@ -565,7 +576,7 @@ object BatterySampleEngine {
             val existing = dao.activeBatteryRun()
             if (existing != null) {
                 Log.i(TAG, "Resuming already-active BatteryRun id=${existing.id}")
-                BatterySessionStore.save(app, existing)
+                BatterySessionStore.ensureSession(app, existing)
                 return@withLock existing
             }
 
@@ -601,7 +612,6 @@ object BatterySampleEngine {
             }
 
             val now = System.currentTimeMillis()
-            val startElapsed = SystemClock.elapsedRealtime()
             val defaultName = if (isCharging) "Battery charging test" else "Idle battery discharging"
             val insertedRun = BatteryRun(
                 name = name.ifBlank { defaultName },
@@ -628,13 +638,13 @@ object BatterySampleEngine {
                     charging = batt.charging
                 )
             )
-            BatterySessionStore.save(app, run)
-            BatterySessionStore.saveStartElapsed(app, id, startElapsed)
+            // Persist fixed-grid anchor immediately (sampleIndex = 0, isRunning = true)
+            BatterySessionStore.startSession(app, run, initialSampleIndex = 0L)
             updateOngoingNotification(app, run, batt.pct, sampleCount = 1, lastSampleTimeMs = now)
             BatteryDiagnostics.update {
                 it.copy(
                     serviceRunning = true,
-                    statusLabel = "Running (Foreground)",
+                    statusLabel = "Running (AlarmClock)",
                     activeRunId = id,
                     samplesCollected = 1,
                     lastSampleTimeMs = now,
@@ -658,7 +668,7 @@ object BatterySampleEngine {
         ctx: Context,
         runId: Long,
         batt: Batt = readBattery(ctx),
-        source: String = "ALARM"
+        source: String = "AlarmClock"
     ): SampleOutcome {
         val app = ctx.applicationContext
         val outcome = mutex.withLock {
@@ -673,10 +683,10 @@ object BatterySampleEngine {
             val existing = dao.batterySamplesOnce(run.id)
             val lastSample = existing.lastOrNull()
             val now = System.currentTimeMillis()
-            val intervalMs = run.intervalSeconds() * 1000L
-            val dedupWindowMs = (intervalMs * 0.45).toLong().coerceIn(400L, 15_000L)
+            val intervalMs = (run.intervalSeconds() * 1000L).coerceAtLeast(1_000L)
+            // Tiny dedup guard ONLY against accidental double-delivery on the same second
+            val dedupWindowMs = (intervalMs * 0.25).toLong().coerceIn(300L, 4_000L)
 
-            // Deduplicate if both setAlarmClock() and the wake-locked executor tick near the same timestamp
             if (source != "BASELINE" && lastSample != null && (now - lastSample.time) < dedupWindowMs) {
                 Log.d(TAG, "Deduplicated $source sample for run=${run.id} (delta=${now - lastSample.time}ms)")
                 updateOngoingNotification(app, run, lastSample.batteryPct, existing.size, lastSample.time)
@@ -742,7 +752,7 @@ object BatterySampleEngine {
             } else {
                 val updated = run.copy(lastLoggedPct = effectivePct)
                 dao.updateBatteryRun(updated)
-                BatterySessionStore.save(app, updated)
+                BatterySessionStore.updateLastLoggedPct(app, effectivePct)
                 updateOngoingNotification(app, updated, effectivePct, newCount, now)
                 BatteryDiagnostics.update {
                     it.copy(
@@ -766,7 +776,7 @@ object BatterySampleEngine {
         ctx: Context,
         runId: Long,
         batt: Batt,
-        source: String = "BROADCAST"
+        source: String = "Broadcast"
     ): SampleOutcome {
         val app = ctx.applicationContext
         val outcome = mutex.withLock {
@@ -848,7 +858,7 @@ object BatterySampleEngine {
             } else {
                 val updated = run.copy(lastLoggedPct = batt.pct)
                 dao.updateBatteryRun(updated)
-                BatterySessionStore.save(app, updated)
+                BatterySessionStore.updateLastLoggedPct(app, batt.pct)
                 updateOngoingNotification(app, updated, batt.pct, newCount, now)
                 BatteryDiagnostics.update {
                     it.copy(
@@ -1020,15 +1030,18 @@ object BatterySampleEngine {
 }
 
 /**
- * Manifest-registered BroadcastReceiver woken by Doze-exempt AlarmManager.setAlarmClock().
- * Handles both sample alarms and 60-second service watchdog checks.
- * Always schedules the next setAlarmClock() FIRST so the chain can never break.
+ * Manifest-registered BroadcastReceiver driven purely by AlarmManager.setAlarmClock().
+ * On EVERY wakeup (10s, 30s, minutes, hours, or % Change 30s backup):
+ *   1. Calls goAsync() + acquires a fresh 20-second PARTIAL_WAKE_LOCK.
+ *   2. Increments sampleIndex and IMMEDIATELY schedules the NEXT fixed-grid setAlarmClock() FIRST.
+ *   3. Reads battery synchronously from sticky ACTION_BATTERY_CHANGED, saves to Room,
+ *      updates notification, plays optional beep, and checks stop threshold.
+ *   4. Releases WakeLock and calls pendingResult.finish() in finally.
  */
 class BatteryAlarmReceiver : BroadcastReceiver() {
     companion object {
         private const val TAG = "BatteryAlarmReceiver"
-        private const val ALARM_WAKELOCK_MS = 15_000L
-        private const val DROP_CHECK_INTERVAL_MS = 60_000L
+        private const val ALARM_WAKELOCK_MS = 20_000L
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -1038,51 +1051,54 @@ class BatteryAlarmReceiver : BroadcastReceiver() {
 
         val pm = app.getSystemService(PowerManager::class.java)
         val wakeLock = try {
-            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TTL:BatteryAlarmClock")?.apply {
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TTL:BatteryAlarmClockWake")?.apply {
                 setReferenceCounted(false)
                 acquire(ALARM_WAKELOCK_MS)
             }
         } catch (e: Exception) {
-            Log.w(TAG, "Unable to acquire 15s alarm WakeLock: ${e.message}", e)
+            Log.w(TAG, "Unable to acquire 20s alarm WakeLock: ${e.message}", e)
             null
         }
 
-        val action = intent.action
         val runIdExtra = intent.getLongExtra(BatteryAlarmScheduler.EXTRA_RUN_ID, -1L)
 
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                if (action == BatteryAlarmScheduler.ACTION_BATTERY_WATCHDOG) {
-                    handleWatchdog(app, runIdExtra)
-                } else {
-                    handleSampleAlarm(app, runIdExtra)
-                }
+                handleAlarmClockTick(app, runIdExtra)
             } catch (e: Exception) {
-                Log.e(TAG, "Unhandled error in BatteryAlarmReceiver ($action)", e)
+                Log.e(TAG, "Unhandled error in BatteryAlarmReceiver", e)
                 BatteryDiagnostics.reportError("Alarm receiver error: ${e.message ?: e.javaClass.simpleName}", app)
             } finally {
                 try {
                     if (wakeLock?.isHeld == true) wakeLock.release()
                 } catch (e: Exception) {
-                    Log.w(TAG, "Error releasing 15s alarm WakeLock", e)
+                    Log.w(TAG, "Error releasing 20s alarm WakeLock", e)
                 }
                 pendingResult.finish()
             }
         }
     }
 
-    private suspend fun handleSampleAlarm(app: Context, runIdExtra: Long) {
-        BatteryDiagnostics.logEvent(app, "Alarm fired at ${BatteryDiagnostics.formatHms()}")
+    private suspend fun handleAlarmClockTick(app: Context, runIdExtra: Long) {
+        val nowMs = System.currentTimeMillis()
+        BatteryDiagnostics.logEvent(app, "AlarmClock fired at ${BatteryDiagnostics.formatHms(nowMs)}")
 
         val session = BatterySessionStore.snapshot(app)
         val dao = Db.get(app).dao()
-        val runId = if (runIdExtra >= 0L) runIdExtra else session?.runId ?: dao.activeBatteryRun()?.id ?: -1L
-        if (runId < 0L) {
+
+        // Resolve active run from SharedPreferences first, falling back to Room
+        val resolvedRunId = when {
+            session != null && session.isRunning -> session.runId
+            runIdExtra >= 0L -> runIdExtra
+            else -> dao.activeBatteryRun()?.id ?: -1L
+        }
+        if (resolvedRunId < 0L) {
+            BatterySessionStore.clear(app)
             BatteryAlarmScheduler.cancelAll(app)
             return
         }
 
-        val run = dao.batteryRun(runId)
+        val run = dao.batteryRun(resolvedRunId)
         if (run == null || run.status != "RUNNING") {
             BatterySessionStore.clear(app)
             BatteryAlarmScheduler.cancelAll(app)
@@ -1090,29 +1106,40 @@ class BatteryAlarmReceiver : BroadcastReceiver() {
             return
         }
 
-        // STEP 1: Schedule the NEXT fixed-grid setAlarmClock() FIRST so the sampling chain can never break or drift
+        // STEP 1 (CRITICAL): Increment sampleIndex & schedule the NEXT fixed-grid setAlarmClock() FIRST
+        // before any battery read, Room write, notification update, or audio beep so the chain NEVER breaks.
         val nextRes = if (run.samplingMode == BatterySamplingMode.TIME) {
-            val intervalMs = run.intervalSeconds() * 1000L
-            // Add a small 500ms cushion so an alarm arriving a few ms early still advances to the next fixed-grid slot
-            val nextGridWall = BatteryAlarmScheduler.nextFixedGridWallMs(
-                startWallMs = run.startTime,
+            val startWall = session?.testStartWallTimeMs ?: run.startTime
+            val intervalMs = (session?.intervalMs ?: (run.intervalSeconds() * 1000L)).coerceAtLeast(1_000L)
+            val currentIdx = session?.sampleIndex ?: ((nowMs - startWall).coerceAtLeast(0L) / intervalMs)
+            val firedIdx = currentIdx + 1L
+            val nextTarget = BatteryAlarmScheduler.computeNextFixedGridTarget(
+                testStartWallTimeMs = startWall,
                 intervalMs = intervalMs,
-                nowWallMs = System.currentTimeMillis() + 500L
+                sampleIndex = firedIdx,
+                nowWallMs = nowMs
             )
-            BatteryAlarmScheduler.scheduleSampleAlarmAt(
+            // Persist fired sampleIndex immediately before scheduling next slot
+            BatterySessionStore.saveSampleIndex(app, nextTarget.nextSampleIndex - 1L)
+            BatteryAlarmScheduler.scheduleAlarmClockAt(
                 ctx = app,
                 runId = run.id,
-                triggerAtWallMs = nextGridWall,
+                triggerAtWallMs = nextTarget.nextTriggerMs,
+                targetSampleIndex = nextTarget.nextSampleIndex,
                 logToDiagnostics = true
             )
         } else {
-            BatteryAlarmScheduler.scheduleSampleAlarm(
+            // % Drop / % Gain mode: 30-second setAlarmClock() backup check
+            val nextBackupMs = nowMs + BatterySessionStore.CHANGE_MODE_BACKUP_MS
+            BatteryAlarmScheduler.scheduleAlarmClockAt(
                 ctx = app,
                 runId = run.id,
-                delayMs = DROP_CHECK_INTERVAL_MS,
+                triggerAtWallMs = nextBackupMs,
+                targetSampleIndex = (session?.sampleIndex ?: 0L) + 1L,
                 logToDiagnostics = false
             )
         }
+
         BatteryDiagnostics.update {
             it.copy(
                 nextScheduledTimeMs = if (run.samplingMode == BatterySamplingMode.TIME) nextRes.triggerWallMs else null,
@@ -1121,82 +1148,35 @@ class BatteryAlarmReceiver : BroadcastReceiver() {
             )
         }
 
-        // STEP 2: Read battery synchronously & write directly to Room (+ beep + update notification + threshold check)
+        // STEP 2: Read battery synchronously via sticky ACTION_BATTERY_CHANGED + save to Room + beep + target check
         val batt = readBattery(app)
         val outcome = if (run.samplingMode == BatterySamplingMode.TIME) {
             BatterySampleEngine.recordTimeSample(app, run.id, batt, source = "AlarmClock")
         } else {
-            BatterySampleEngine.handleBatteryBroadcast(app, run.id, batt, source = "AlarmClockChangeCheck")
+            BatterySampleEngine.handleBatteryBroadcast(app, run.id, batt, source = "AlarmClock30sCheck")
         }
 
-        // STEP 3: If target was reached or run ended, cancel the pre-scheduled alarm and stop the service
+        // STEP 3: If completed, cancel the pre-scheduled alarm and stop the protector service;
+        // otherwise ensure the Foreground Service protector stays alive without disturbing the alarm chain.
         if (outcome.completed || outcome.run == null || outcome.run.status != "RUNNING") {
-            BatteryAlarmScheduler.cancelAll(app)
-            app.stopService(Intent(app, BatterySamplingService::class.java))
-        }
-    }
-
-    private suspend fun handleWatchdog(app: Context, runIdExtra: Long) {
-        val dao = Db.get(app).dao()
-        val run = (if (runIdExtra >= 0L) dao.batteryRun(runIdExtra) else null) ?: dao.activeBatteryRun()
-        if (run == null || run.status != "RUNNING") {
             BatterySessionStore.clear(app)
             BatteryAlarmScheduler.cancelAll(app)
-            return
-        }
-
-        // Reschedule next 60s watchdog alarm FIRST
-        BatteryAlarmScheduler.scheduleWatchdogAlarm(app, run.id, BatteryAlarmScheduler.WATCHDOG_INTERVAL_MS)
-
-        val isSubMinute = run.samplingMode == BatterySamplingMode.TIME && run.intervalSeconds() < 60L
-        val needsWakeLock = isSubMinute || Prefs.batteryStrictWakeLock(app) || !BatteryPowerHelper.canScheduleExactAlarms(app)
-
-        // If the OS killed BatterySamplingService or dropped the continuous WakeLock, revive immediately
-        if (!BatterySamplingService.isServiceAlive || (needsWakeLock && !BatterySamplingService.isWakeLockHeld)) {
+            app.stopService(Intent(app, BatterySamplingService::class.java))
+        } else if (!BatterySamplingService.isServiceAlive) {
             val reviveIntent = Intent(app, BatterySamplingService::class.java)
-                .setAction(BatterySamplingService.ACTION_START)
+                .setAction(BatterySamplingService.ACTION_REVIVE_PROTECTOR)
                 .putExtra(BatterySamplingService.EXTRA_RUN_ID, run.id)
-            try {
+            runCatching {
                 ContextCompat.startForegroundService(app, reviveIntent)
-                BatteryDiagnostics.logEvent(app, "Watchdog revived service & WakeLock for run #${run.id}")
-            } catch (e: Exception) {
-                Log.e(TAG, "Watchdog could not revive Foreground Service", e)
-                BatteryDiagnostics.reportError("Watchdog revive blocked: ${e.message ?: e.javaClass.simpleName}", app)
-            }
-        }
-
-        // Safety catch-up: if TIME mode sample is overdue by > 15s (e.g., after an OS hiccup), record immediately
-        if (run.samplingMode == BatterySamplingMode.TIME) {
-            val intervalMs = run.intervalSeconds() * 1000L
-            val lastSampleTime = dao.batterySamplesOnce(run.id).lastOrNull()?.time ?: run.startTime
-            if (System.currentTimeMillis() - lastSampleTime >= intervalMs + 15_000L) {
-                val batt = readBattery(app)
-                val outcome = BatterySampleEngine.recordTimeSample(app, run.id, batt, source = "WatchdogCatchup")
-                if (outcome.completed) {
-                    BatteryAlarmScheduler.cancelAll(app)
-                    app.stopService(Intent(app, BatterySamplingService::class.java))
-                } else if (!isSubMinute) {
-                    // Only reschedule sample AlarmClock for >= 60s tests, strictly snapped back to the fixed grid.
-                    // Never schedule a short sub-minute sample alarm here (the revived fixed-grid thread owns sub-minute ticks).
-                    val nextGridWall = BatteryAlarmScheduler.nextFixedGridWallMs(
-                        startWallMs = run.startTime,
-                        intervalMs = intervalMs,
-                        nowWallMs = System.currentTimeMillis() + 500L
-                    )
-                    val res = BatteryAlarmScheduler.scheduleSampleAlarmAt(app, run.id, nextGridWall)
-                    BatteryDiagnostics.update {
-                        it.copy(
-                            nextScheduledTimeMs = res.triggerWallMs,
-                            usingFallbackAlarm = !res.usedAlarmClock
-                        )
-                    }
-                }
+                BatteryDiagnostics.logEvent(app, "Protector service revived for run #${run.id}")
+            }.onFailure { e ->
+                Log.w(TAG, "Unable to revive protector service: ${e.message}", e)
             }
         }
     }
 }
 
-/** Resumes any interrupted RUNNING battery discharging test after device reboot. */
+/** Resumes any interrupted RUNNING battery test after device reboot. */
 class BatteryBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
@@ -1222,8 +1202,12 @@ class BatteryBootReceiver : BroadcastReceiver() {
 }
 
 /**
- * Dedicated START_STICKY Foreground Service (specialUse) for zero-miss Battery Discharging Tests
- * across On-Screen, Background, Idle (Deep Doze), and Locked-Screen states.
+ * START_STICKY Foreground Service protector (specialUse).
+ * Keeps the process at foreground priority with the live notification and dynamically listens to
+ * ACTION_BATTERY_CHANGED for instant % Drop / % Gain and target-reached detection.
+ *
+ * ZERO in-process sampling timers exist here: ALL timed sampling is driven exclusively by
+ * BatteryAlarmReceiver via fixed-grid AlarmManager.setAlarmClock() chaining.
  */
 class BatterySamplingService : Service() {
     companion object {
@@ -1232,6 +1216,7 @@ class BatterySamplingService : Service() {
         @Volatile var isWakeLockHeld: Boolean = false
 
         const val ACTION_START = "com.testlogger.app.BATTERY_SAMPLING_START"
+        const val ACTION_REVIVE_PROTECTOR = "com.testlogger.app.BATTERY_SAMPLING_REVIVE"
         const val ACTION_STOP = "com.testlogger.app.BATTERY_SAMPLING_STOP"
         const val ACTION_UPDATE_SETTINGS = "com.testlogger.app.BATTERY_SAMPLING_UPDATE_SETTINGS"
 
@@ -1242,15 +1227,10 @@ class BatterySamplingService : Service() {
         const val EXTRA_SAMPLING_UNIT = "sampling_unit"
         const val EXTRA_TARGET_PCT = "target_pct"
         const val EXTRA_TEST_TYPE = "test_type"
-
-        private const val DROP_ALARM_CHECK_MS = 60_000L
-        private const val SLEEP_SLICE_MS = 500L
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val loopRunning = AtomicBoolean(false)
-    @Volatile private var samplingThread: Thread? = null
-    private var serviceWakeLock: PowerManager.WakeLock? = null
+    private var protectorWakeLock: PowerManager.WakeLock? = null
     @Volatile private var activeRunId: Long = -1L
     private var receiverRegistered = false
 
@@ -1287,7 +1267,7 @@ class BatterySamplingService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 enterForeground("TTL Battery Test", "Stopping battery test…")
-                stopFixedGridLoop()
+                BatterySessionStore.clear(applicationContext)
                 BatteryAlarmScheduler.cancelAll(applicationContext)
                 scope.launch {
                     try {
@@ -1306,7 +1286,33 @@ class BatterySamplingService : Service() {
                 scope.launch {
                     val run = Db.get(applicationContext).dao().activeBatteryRun()
                     if (run != null && run.status == "RUNNING") {
-                        applyWakeLockPolicy(run)
+                        applyOptionalProtectorWakeLock()
+                    }
+                }
+                return START_STICKY
+            }
+
+            ACTION_REVIVE_PROTECTOR -> {
+                val session = BatterySessionStore.snapshot(applicationContext)
+                val isCharging = session?.testType == BatteryTestType.CHARGING
+                val notifTitle = if (isCharging) "TTL Battery Charging Test" else "TTL Battery Discharging Test"
+                if (!enterForeground(notifTitle, "Restoring foreground monitor…")) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                isServiceAlive = true
+                val requestedRunId = intent.getLongExtra(EXTRA_RUN_ID, session?.runId ?: -1L)
+                scope.launch {
+                    try {
+                        val dao = Db.get(applicationContext).dao()
+                        val run = (if (requestedRunId >= 0L) dao.batteryRun(requestedRunId) else null) ?: dao.activeBatteryRun()
+                        if (run == null || run.status != "RUNNING") {
+                            shutdownCleanly()
+                            return@launch
+                        }
+                        attachProtectorOnly(run)
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Failed to revive protector service", e)
                     }
                 }
                 return START_STICKY
@@ -1322,7 +1328,7 @@ class BatterySamplingService : Service() {
                     ?: if (isCharging) "Battery charging test" else "Battery discharging test"
                 val startedForeground = enterForeground(
                     notifTitle,
-                    "Test: $initialName | Initializing background sampling…"
+                    "Test: $initialName | Scheduling AlarmClock…"
                 )
                 if (!startedForeground) {
                     stopSelf()
@@ -1364,7 +1370,7 @@ class BatterySamplingService : Service() {
                             shutdownCleanly()
                             return@launch
                         }
-                        startMonitoringRun(run)
+                        startProtectorAndScheduleFirstAlarm(run)
                     } catch (e: Exception) {
                         Log.e(TAG, "Failed to initialize BatterySamplingService", e)
                         BatteryDiagnostics.reportError("Service startup failed: ${e.message ?: e.javaClass.simpleName}", applicationContext)
@@ -1395,12 +1401,45 @@ class BatterySamplingService : Service() {
         }
     }
 
-    private suspend fun startMonitoringRun(run: BatteryRun) {
+    /** Re-attaches foreground notification + dynamic broadcast receiver WITHOUT touching the active AlarmClock chain. */
+    private suspend fun attachProtectorOnly(run: BatteryRun) {
         activeRunId = run.id
         isServiceAlive = true
-        stopFixedGridLoop()
+        BatterySessionStore.ensureSession(applicationContext, run)
+        val existing = Db.get(applicationContext).dao().batterySamplesOnce(run.id)
+        val lastSample = existing.lastOrNull()
+        BatterySampleEngine.updateOngoingNotification(
+            applicationContext,
+            run,
+            lastSample?.batteryPct ?: run.lastLoggedPct,
+            existing.size,
+            lastSample?.time
+        )
+        registerBatteryReceiver()
+        applyOptionalProtectorWakeLock()
+        BatteryDiagnostics.update {
+            it.copy(
+                serviceRunning = true,
+                statusLabel = "Running (AlarmClock)",
+                activeRunId = run.id,
+                samplesCollected = existing.size,
+                lastSampleTimeMs = lastSample?.time,
+                lastSamplePct = lastSample?.batteryPct ?: run.lastLoggedPct,
+                wakeLockHeld = isWakeLockHeld,
+                errorMessage = null
+            )
+        }
+    }
+
+    /**
+     * Initializes the foreground protector + dynamic ACTION_BATTERY_CHANGED receiver and kicks off
+     * the pure AlarmManager.setAlarmClock() chain. Does NOT start any in-process timer or thread.
+     */
+    private suspend fun startProtectorAndScheduleFirstAlarm(run: BatteryRun) {
+        activeRunId = run.id
+        isServiceAlive = true
         BatteryAlarmScheduler.cancelAll(applicationContext)
-        BatterySessionStore.save(applicationContext, run)
+        BatterySessionStore.ensureSession(applicationContext, run)
 
         val dao = Db.get(applicationContext).dao()
         val currentBatt = readBattery(applicationContext)
@@ -1424,19 +1463,8 @@ class BatterySamplingService : Service() {
             lastSample?.time
         )
 
-        BatteryDiagnostics.update {
-            it.copy(
-                serviceRunning = true,
-                statusLabel = "Running (Foreground)",
-                activeRunId = run.id,
-                samplesCollected = existing.size,
-                lastSampleTimeMs = lastSample?.time,
-                lastSamplePct = lastSample?.batteryPct ?: run.lastLoggedPct,
-                errorMessage = null
-            )
-        }
-
         registerBatteryReceiver()
+        applyOptionalProtectorWakeLock()
 
         val alreadyAtTarget = if (run.isChargingTest()) {
             currentBatt.pct in 0..100 && currentBatt.pct >= run.targetPct
@@ -1449,267 +1477,107 @@ class BatterySamplingService : Service() {
             return
         }
 
-        // Always start the 60-second AlarmClock Watchdog to verify/revive BatterySamplingService & WakeLock
-        BatteryAlarmScheduler.scheduleWatchdogAlarm(applicationContext, run.id, BatteryAlarmScheduler.WATCHDOG_INTERVAL_MS)
-
-        val strictWakeLock = Prefs.batteryStrictWakeLock(applicationContext)
-        val canExact = BatteryPowerHelper.canScheduleExactAlarms(applicationContext)
-
+        val session = BatterySessionStore.snapshot(applicationContext)
         if (run.samplingMode == BatterySamplingMode.TIME) {
-            val intervalSec = run.intervalSeconds()
-            val intervalMs = intervalSec * 1000L
-            val nextGridWall = BatteryAlarmScheduler.nextFixedGridWallMs(
-                startWallMs = run.startTime,
+            val startWall = session?.testStartWallTimeMs ?: run.startTime
+            val intervalMs = (run.intervalSeconds() * 1000L).coerceAtLeast(1_000L)
+            val currentIdx = session?.sampleIndex ?: 0L
+            val firstTarget = BatteryAlarmScheduler.computeNextFixedGridTarget(
+                testStartWallTimeMs = startWall,
                 intervalMs = intervalMs,
+                sampleIndex = currentIdx,
                 nowWallMs = System.currentTimeMillis()
             )
-
-            if (intervalSec < 60L) {
-                // Sub-minute intervals (1–59s): continuous PARTIAL_WAKE_LOCK + dedicated elapsedRealtime fixed-grid thread
-                acquireContinuousWakeLock()
-                BatteryDiagnostics.logEvent(applicationContext, "Sub-minute fixed-grid sampler active (every ${intervalSec}s with continuous WakeLock)")
-                BatteryDiagnostics.update {
-                    it.copy(
-                        nextScheduledTimeMs = nextGridWall,
-                        usingFallbackAlarm = false,
-                        wakeLockHeld = isWakeLockHeld,
-                        warningMessage = null
-                    )
-                }
-                startFixedGridTimeLoop(run, intervalMs, rescheduleAlarmClock = false)
-            } else {
-                // >= 60s intervals: Doze-exempt AlarmManager.setAlarmClock() strictly anchored to fixed grid
-                val alarmRes = BatteryAlarmScheduler.scheduleSampleAlarmAt(applicationContext, run.id, nextGridWall)
-                val shouldHoldWakeLock = strictWakeLock || !alarmRes.usedAlarmClock
-
-                if (shouldHoldWakeLock) {
-                    acquireContinuousWakeLock()
-                    // Run fixed-grid wake-locked thread aligned with AlarmClock (deduplicated in mutex)
-                    startFixedGridTimeLoop(run, intervalMs, rescheduleAlarmClock = alarmRes.usedAlarmClock)
-                } else {
-                    releaseWakeLock()
-                }
-
-                BatteryDiagnostics.update {
-                    it.copy(
-                        nextScheduledTimeMs = alarmRes.triggerWallMs ?: nextGridWall,
-                        usingFallbackAlarm = !alarmRes.usedAlarmClock,
-                        wakeLockHeld = isWakeLockHeld,
-                        warningMessage = alarmRes.warning
-                    )
-                }
-            }
-        } else {
-            // % Drop / % Gain mode: dynamic ACTION_BATTERY_CHANGED receiver + periodic 60s AlarmClock check
-            val alarmRes = BatteryAlarmScheduler.scheduleSampleAlarm(
+            BatterySessionStore.saveSampleIndex(applicationContext, firstTarget.nextSampleIndex - 1L)
+            val alarmRes = BatteryAlarmScheduler.scheduleAlarmClockAt(
                 ctx = applicationContext,
                 runId = run.id,
-                delayMs = DROP_ALARM_CHECK_MS,
+                triggerAtWallMs = firstTarget.nextTriggerMs,
+                targetSampleIndex = firstTarget.nextSampleIndex,
+                logToDiagnostics = true
+            )
+            BatteryDiagnostics.update {
+                it.copy(
+                    serviceRunning = true,
+                    statusLabel = "Running (AlarmClock)",
+                    activeRunId = run.id,
+                    samplesCollected = existing.size,
+                    lastSampleTimeMs = lastSample?.time,
+                    lastSamplePct = lastSample?.batteryPct ?: run.lastLoggedPct,
+                    nextScheduledTimeMs = alarmRes.triggerWallMs,
+                    usingFallbackAlarm = !alarmRes.usedAlarmClock,
+                    wakeLockHeld = isWakeLockHeld,
+                    warningMessage = alarmRes.warning,
+                    errorMessage = null
+                )
+            }
+        } else {
+            // % Drop / % Gain mode: dynamic ACTION_BATTERY_CHANGED receiver + 30-second setAlarmClock() backup check
+            val nextBackupMs = System.currentTimeMillis() + BatterySessionStore.CHANGE_MODE_BACKUP_MS
+            val alarmRes = BatteryAlarmScheduler.scheduleAlarmClockAt(
+                ctx = applicationContext,
+                runId = run.id,
+                triggerAtWallMs = nextBackupMs,
+                targetSampleIndex = (session?.sampleIndex ?: 0L) + 1L,
                 logToDiagnostics = false
             )
             val modeVerb = if (run.isChargingTest()) "% Gain" else "% Drop"
             BatteryDiagnostics.logEvent(
                 applicationContext,
-                if (alarmRes.usedAlarmClock) "$modeVerb mode active: dynamic receiver + 60s AlarmClock check"
-                else "$modeVerb mode active: dynamic receiver + WakeLock 30s safety check"
+                "$modeVerb mode active: dynamic receiver + 30s AlarmClock backup"
             )
-            val shouldHoldWakeLock = strictWakeLock || !canExact
-            if (shouldHoldWakeLock) {
-                acquireContinuousWakeLock()
-                startFixedGridChangeLoop(run)
-            } else {
-                releaseWakeLock()
-            }
             BatteryDiagnostics.update {
                 it.copy(
+                    serviceRunning = true,
+                    statusLabel = "Running (AlarmClock)",
+                    activeRunId = run.id,
+                    samplesCollected = existing.size,
+                    lastSampleTimeMs = lastSample?.time,
+                    lastSamplePct = lastSample?.batteryPct ?: run.lastLoggedPct,
                     nextScheduledTimeMs = null,
                     usingFallbackAlarm = !alarmRes.usedAlarmClock,
                     wakeLockHeld = isWakeLockHeld,
-                    warningMessage = if (!alarmRes.usedAlarmClock) alarmRes.warning else null
+                    warningMessage = if (!alarmRes.usedAlarmClock) alarmRes.warning else null,
+                    errorMessage = null
                 )
             }
         }
     }
 
-    private fun applyWakeLockPolicy(run: BatteryRun) {
+    /** Optional process-protector WakeLock (runs NO duplicate timer; AlarmClock solely triggers samples). */
+    @SuppressLint("WakelockTimeout")
+    private fun applyOptionalProtectorWakeLock() {
         val strict = Prefs.batteryStrictWakeLock(applicationContext)
-        val canExact = BatteryPowerHelper.canScheduleExactAlarms(applicationContext)
-        val subMinute = run.samplingMode == BatterySamplingMode.TIME && run.intervalSeconds() < 60L
-        val shouldHold = strict || subMinute || !canExact
-
-        if (shouldHold) {
-            acquireContinuousWakeLock()
-            if (!loopRunning.get()) {
-                if (run.samplingMode == BatterySamplingMode.TIME) {
-                    val intervalMs = run.intervalSeconds() * 1000L
-                    startFixedGridTimeLoop(run, intervalMs, rescheduleAlarmClock = canExact && !subMinute)
-                } else {
-                    startFixedGridChangeLoop(run)
-                }
+        if (strict) {
+            try {
+                val pm = getSystemService(PowerManager::class.java) ?: return
+                val wl = protectorWakeLock ?: pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "TTL:BatteryServiceProtector"
+                ).apply {
+                    setReferenceCounted(false)
+                }.also { protectorWakeLock = it }
+                if (!wl.isHeld) wl.acquire()
+                isWakeLockHeld = wl.isHeld
+            } catch (e: Exception) {
+                Log.w(TAG, "Protector WakeLock warning: ${e.message}", e)
+                isWakeLockHeld = false
             }
-            BatteryDiagnostics.logEvent(applicationContext, "Strict WakeLock enabled (continuous CPU wake lock active)")
         } else {
-            stopFixedGridLoop()
             releaseWakeLock()
-            BatteryDiagnostics.logEvent(applicationContext, "Strict WakeLock disabled (relying on fixed-grid AlarmClock wakeups)")
         }
         BatteryDiagnostics.update { it.copy(wakeLockHeld = isWakeLockHeld) }
     }
 
-    /**
-     * Dedicated monotonic fixed-grid sampler thread anchored to SystemClock.elapsedRealtime().
-     * Computes every tick as `startElapsedMs + (sampleIndex * intervalMs)` so latency never
-     * accumulates into cadence drift, and waits in short <= 500ms slices while holding a
-     * continuous PARTIAL_WAKE_LOCK so deep CPU sleep cannot freeze sampling.
-     */
-    private fun startFixedGridTimeLoop(
-        run: BatteryRun,
-        intervalMs: Long,
-        rescheduleAlarmClock: Boolean
-    ) {
-        stopFixedGridLoop()
-        val safeInterval = intervalMs.coerceAtLeast(1_000L)
-        val startElapsedMs = BatterySessionStore.resolveStartElapsed(applicationContext, run)
-        loopRunning.set(true)
-
-        val worker = Thread({
-            try {
-                val initNowElapsed = SystemClock.elapsedRealtime()
-                var sampleIndex = (((initNowElapsed - startElapsedMs).coerceAtLeast(0L)) / safeInterval) + 1L
-
-                while (loopRunning.get() && activeRunId == run.id) {
-                    val nextSampleElapsed = startElapsedMs + (sampleIndex * safeInterval)
-                    val nextSampleWall = run.startTime + (sampleIndex * safeInterval)
-
-                    BatteryDiagnostics.update {
-                        if (it.activeRunId == run.id) it.copy(nextScheduledTimeMs = nextSampleWall) else it
-                    }
-
-                    // Sleep in short bounded slices against SystemClock.elapsedRealtime()
-                    while (loopRunning.get() && activeRunId == run.id) {
-                        val remaining = nextSampleElapsed - SystemClock.elapsedRealtime()
-                        if (remaining <= 0L) break
-                        try {
-                            Thread.sleep(remaining.coerceAtMost(SLEEP_SLICE_MS))
-                        } catch (_: InterruptedException) {
-                            if (!loopRunning.get() || activeRunId != run.id) return@Thread
-                        }
-                    }
-
-                    if (!loopRunning.get() || activeRunId != run.id) break
-
-                    // Ensure continuous WakeLock stays held before reading/logging/beeping
-                    acquireContinuousWakeLock()
-
-                    try {
-                        val batt = readBattery(applicationContext)
-                        val outcome = runBlocking {
-                            BatterySampleEngine.recordTimeSample(
-                                ctx = applicationContext,
-                                runId = run.id,
-                                batt = batt,
-                                source = if (safeInterval < 60_000L) "FixedGridSubMin" else "FixedGridWakeLock"
-                            )
-                        }
-                        if (outcome.completed || outcome.run == null) {
-                            shutdownCleanly()
-                            break
-                        }
-
-                        // Strictly advance to the next fixed-grid index (never `now + intervalMs`)
-                        val afterElapsed = SystemClock.elapsedRealtime()
-                        val computedNext = (((afterElapsed - startElapsedMs).coerceAtLeast(0L)) / safeInterval) + 1L
-                        sampleIndex = maxOf(sampleIndex + 1L, computedNext)
-
-                        if (rescheduleAlarmClock && outcome.recorded) {
-                            val nextAlarmWall = run.startTime + (sampleIndex * safeInterval)
-                            BatteryAlarmScheduler.scheduleSampleAlarmAt(applicationContext, run.id, nextAlarmWall)
-                        }
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Error in fixed-grid sampling tick", e)
-                        BatteryDiagnostics.reportError("Sampler tick error: ${e.message ?: e.javaClass.simpleName}", applicationContext)
-                        val afterErrElapsed = SystemClock.elapsedRealtime()
-                        sampleIndex = (((afterErrElapsed - startElapsedMs).coerceAtLeast(0L)) / safeInterval) + 1L
-                    }
-                }
-            } finally {
-                if (Thread.currentThread() === samplingThread) {
-                    loopRunning.set(false)
-                }
-            }
-        }, "TTL-FixedGridSampler").apply {
-            isDaemon = true
-            priority = Thread.NORM_PRIORITY + 1
+    private fun releaseWakeLock() {
+        try {
+            if (protectorWakeLock?.isHeld == true) protectorWakeLock?.release()
+        } catch (e: Exception) {
+            Log.w(TAG, "Error releasing protector PARTIAL_WAKE_LOCK", e)
         }
-
-        samplingThread = worker
-        worker.start()
-    }
-
-    /** Periodic 30-second WakeLock-backed safety poll for % Drop / % Gain mode. */
-    private fun startFixedGridChangeLoop(run: BatteryRun) {
-        stopFixedGridLoop()
-        val pollMs = 30_000L
-        loopRunning.set(true)
-
-        val worker = Thread({
-            try {
-                var nextCheckElapsed = SystemClock.elapsedRealtime() + pollMs
-                while (loopRunning.get() && activeRunId == run.id) {
-                    while (loopRunning.get() && activeRunId == run.id) {
-                        val remaining = nextCheckElapsed - SystemClock.elapsedRealtime()
-                        if (remaining <= 0L) break
-                        try {
-                            Thread.sleep(remaining.coerceAtMost(SLEEP_SLICE_MS))
-                        } catch (_: InterruptedException) {
-                            if (!loopRunning.get() || activeRunId != run.id) return@Thread
-                        }
-                    }
-                    if (!loopRunning.get() || activeRunId != run.id) break
-                    nextCheckElapsed += pollMs
-                    if (nextCheckElapsed <= SystemClock.elapsedRealtime()) {
-                        nextCheckElapsed = SystemClock.elapsedRealtime() + pollMs
-                    }
-
-                    acquireContinuousWakeLock()
-                    try {
-                        val batt = readBattery(applicationContext)
-                        val outcome = runBlocking {
-                            BatterySampleEngine.handleBatteryBroadcast(
-                                ctx = applicationContext,
-                                runId = run.id,
-                                batt = batt,
-                                source = "StrictChangeCheck"
-                            )
-                        }
-                        if (outcome.completed || outcome.run == null) {
-                            shutdownCleanly()
-                            break
-                        }
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Error in % Change safety check", e)
-                    }
-                }
-            } finally {
-                if (Thread.currentThread() === samplingThread) {
-                    loopRunning.set(false)
-                }
-            }
-        }, "TTL-FixedGridChangeCheck").apply {
-            isDaemon = true
-        }
-
-        samplingThread = worker
-        worker.start()
-    }
-
-    private fun stopFixedGridLoop() {
-        loopRunning.set(false)
-        val t = samplingThread
-        samplingThread = null
-        if (t != null && t !== Thread.currentThread()) {
-            runCatching { t.interrupt() }
-        }
+        protectorWakeLock = null
+        isWakeLockHeld = false
+        BatteryDiagnostics.update { it.copy(wakeLockHeld = false) }
     }
 
     private fun registerBatteryReceiver() {
@@ -1739,45 +1607,8 @@ class BatterySamplingService : Service() {
         receiverRegistered = false
     }
 
-    /**
-     * Holds a continuous service-scoped PARTIAL_WAKE_LOCK with NO short timeout so the CPU
-     * cannot enter deep sleep mid-test. Released explicitly only on STOP, target reached, or onDestroy().
-     */
-    @SuppressLint("WakelockTimeout")
-    private fun acquireContinuousWakeLock() {
-        try {
-            val pm = getSystemService(PowerManager::class.java) ?: return
-            val wl = serviceWakeLock ?: pm.newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK,
-                "TTL:BatterySamplingContinuousWakeLock"
-            ).apply {
-                setReferenceCounted(false)
-            }.also { serviceWakeLock = it }
-            if (!wl.isHeld) {
-                wl.acquire()
-            }
-            isWakeLockHeld = wl.isHeld
-            BatteryDiagnostics.update { it.copy(wakeLockHeld = isWakeLockHeld) }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to acquire continuous PARTIAL_WAKE_LOCK", e)
-            BatteryDiagnostics.reportError("WakeLock acquisition failed: ${e.message}", applicationContext)
-        }
-    }
-
-    private fun releaseWakeLock() {
-        try {
-            if (serviceWakeLock?.isHeld == true) serviceWakeLock?.release()
-        } catch (e: Exception) {
-            Log.w(TAG, "Error releasing PARTIAL_WAKE_LOCK", e)
-        }
-        serviceWakeLock = null
-        isWakeLockHeld = false
-        BatteryDiagnostics.update { it.copy(wakeLockHeld = false) }
-    }
-
     private fun shutdownCleanly() {
         isServiceAlive = false
-        stopFixedGridLoop()
         activeRunId = -1L
         BatteryAlarmScheduler.cancelAll(applicationContext)
         unregisterBatteryReceiver()
@@ -1799,7 +1630,6 @@ class BatterySamplingService : Service() {
 
     override fun onDestroy() {
         isServiceAlive = false
-        stopFixedGridLoop()
         unregisterBatteryReceiver()
         releaseWakeLock()
         BatteryDiagnostics.update {
