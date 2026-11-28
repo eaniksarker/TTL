@@ -7,6 +7,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -25,77 +26,68 @@ class App : Application() {
 }
 
 object BatteryLogger {
+    private const val TAG = "BatteryLogger"
+
     fun start(
         ctx: Context,
         name: String,
         samplingMode: String,
         samplingValue: Int,
         samplingUnit: String,
-        targetPct: Int
+        targetPct: Int,
+        testType: String = BatteryTestType.DISCHARGING
     ) {
         val app = ctx.applicationContext
-        CoroutineScope(Dispatchers.IO).launch {
-            val dao = Db.get(app).dao()
-            // Avoid two independent battery runs at once.
-            val existing = dao.activeBatteryRun()
-            if (existing != null) return@launch
-            val b = readBattery(app)
-            val safeTarget = targetPct.coerceIn(0, 99)
-            if (b.pct <= safeTarget) return@launch
-
-            val safeValue = when (samplingMode) {
-                BatterySamplingMode.PERCENT_DROP -> samplingValue.coerceIn(1, 50)
-                else -> samplingValue.coerceAtLeast(1)
-            }
-            val safeUnit = when (samplingMode) {
-                BatterySamplingMode.PERCENT_DROP -> BatteryTimeUnit.PERCENT
-                else -> samplingUnit
-            }
-            val approxMinutes = when {
-                samplingMode == BatterySamplingMode.PERCENT_DROP -> 0
-                safeUnit == BatteryTimeUnit.HOURS -> safeValue * 60
-                safeUnit == BatteryTimeUnit.SECONDS -> (safeValue / 60).coerceAtLeast(1)
-                else -> safeValue
-            }
-            val now = System.currentTimeMillis()
-            val id = dao.insertBatteryRun(
-                BatteryRun(
-                    name = name.ifBlank { "Idle battery discharging" },
-                    startTime = now,
-                    startPct = b.pct,
-                    targetPct = safeTarget,
-                    intervalMinutes = approxMinutes,
-                    startCharging = b.charging,
-                    samplingMode = samplingMode,
-                    samplingValue = safeValue,
-                    samplingUnit = safeUnit,
-                    lastLoggedPct = b.pct
-                )
-            )
-            // Log initial baseline sample immediately
-            dao.insertBatterySample(
-                BatterySample(
-                    runId = id,
-                    time = now,
-                    batteryPct = b.pct,
-                    tempC = b.tempC,
-                    charging = b.charging
-                )
-            )
-            val intent = Intent(app, BatteryDischargingService::class.java)
-                .setAction(BatteryDischargingService.ACTION_START)
-                .putExtra(BatteryDischargingService.EXTRA_RUN_ID, id)
+        BatteryDiagnostics.clearError()
+        val defaultName = if (testType == BatteryTestType.CHARGING) "Battery charging test" else "Idle battery discharging"
+        val intent = Intent(app, BatterySamplingService::class.java)
+            .setAction(BatterySamplingService.ACTION_START)
+            .putExtra(BatterySamplingService.EXTRA_NAME, name.ifBlank { defaultName })
+            .putExtra(BatterySamplingService.EXTRA_SAMPLING_MODE, samplingMode)
+            .putExtra(BatterySamplingService.EXTRA_SAMPLING_VALUE, samplingValue)
+            .putExtra(BatterySamplingService.EXTRA_SAMPLING_UNIT, samplingUnit)
+            .putExtra(BatterySamplingService.EXTRA_TARGET_PCT, targetPct)
+            .putExtra(BatterySamplingService.EXTRA_TEST_TYPE, testType)
+        try {
             ContextCompat.startForegroundService(app, intent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start BatterySamplingService", e)
+            BatteryDiagnostics.reportError("Could not start foreground service: ${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
+    fun resume(ctx: Context, runId: Long) {
+        val app = ctx.applicationContext
+        BatteryDiagnostics.clearError()
+        val intent = Intent(app, BatterySamplingService::class.java)
+            .setAction(BatterySamplingService.ACTION_START)
+            .putExtra(BatterySamplingService.EXTRA_RUN_ID, runId)
+        try {
+            ContextCompat.startForegroundService(app, intent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to resume BatterySamplingService for run=$runId", e)
+            BatteryDiagnostics.reportError("Could not resume foreground service: ${e.message ?: e.javaClass.simpleName}")
         }
     }
 
     fun stop(ctx: Context) {
         val app = ctx.applicationContext
-        val intent = Intent(app, BatteryDischargingService::class.java)
-            .setAction(BatteryDischargingService.ACTION_STOP)
-        runCatching { app.startService(intent) }.onFailure {
-            CoroutineScope(Dispatchers.IO).launch { BatterySampleEngine.stopManually(app) }
+        val intent = Intent(app, BatterySamplingService::class.java)
+            .setAction(BatterySamplingService.ACTION_STOP)
+        try {
+            ContextCompat.startForegroundService(app, intent)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to dispatch STOP intent to BatterySamplingService", e)
+            BatteryDiagnostics.reportError("Stop failed: ${e.message ?: e.javaClass.simpleName}", app)
         }
+    }
+
+    fun notifySettingsChanged(ctx: Context) {
+        if (!BatterySamplingService.isServiceAlive) return
+        val app = ctx.applicationContext
+        val intent = Intent(app, BatterySamplingService::class.java)
+            .setAction(BatterySamplingService.ACTION_UPDATE_SETTINGS)
+        runCatching { app.startService(intent) }
     }
 }
 
@@ -141,7 +133,6 @@ object Logger {
 class MonitorService : Service() {
     companion object {
         const val ACTION_START = "start"; const val ACTION_AFTER = "after"; const val ACTION_STOP = "stop"
-        const val ACTION_BATTERY_START = "battery_start"; const val ACTION_BATTERY_STOP = "battery_stop"
         private const val CH = "monitor"; private const val CH_ALERT = "alerts"
     }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -153,21 +144,7 @@ class MonitorService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
-        if (action == ACTION_BATTERY_STOP) {
-            job?.cancel()
-            scope.launch {
-                val dao = Db.get(applicationContext).dao()
-                dao.activeBatteryRun()?.let { r ->
-                    val b = readBattery(applicationContext)
-                    dao.insertBatterySample(BatterySample(runId = r.id, time = System.currentTimeMillis(), batteryPct = b.pct, tempC = b.tempC, charging = b.charging))
-                    dao.updateBatteryRun(r.copy(endTime = System.currentTimeMillis(), endCharging = b.charging, status = "STOPPED"))
-                }
-                releaseWakeLock(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
-            }
-            return START_NOT_STICKY
-        }
         if (intent == null) {
-            // START_STICKY may restart the service without the original Intent. Resume a persisted battery run if present.
             val nm = getSystemService(NotificationManager::class.java)
             nm.createNotificationChannel(NotificationChannel(CH, "TestLogger monitoring", NotificationManager.IMPORTANCE_LOW))
             ServiceCompat.startForeground(this, 1, NotificationCompat.Builder(this, CH)
@@ -180,9 +157,9 @@ class MonitorService : Service() {
                 if (run != null) {
                     ContextCompat.startForegroundService(
                         applicationContext,
-                        Intent(applicationContext, BatteryDischargingService::class.java)
-                            .setAction(BatteryDischargingService.ACTION_START)
-                            .putExtra(BatteryDischargingService.EXTRA_RUN_ID, run.id)
+                        Intent(applicationContext, BatterySamplingService::class.java)
+                            .setAction(BatterySamplingService.ACTION_START)
+                            .putExtra(BatterySamplingService.EXTRA_RUN_ID, run.id)
                     )
                 }
                 if (activeTest != null) {
@@ -200,10 +177,6 @@ class MonitorService : Service() {
         }
         if (action == ACTION_STOP) {
             job?.cancel(); releaseWakeLock(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf(); return START_NOT_STICKY
-        }
-        if (action == ACTION_BATTERY_START) {
-            startBatteryLogging(intent)
-            return START_STICKY
         }
         val testId = intent.getLongExtra("testId", -1)
         val interval = intent.getIntExtra("interval", 30).coerceAtLeast(5)
@@ -238,45 +211,6 @@ class MonitorService : Service() {
             releaseWakeLock(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
         }
         return START_STICKY
-    }
-
-    private fun startBatteryLogging(intent: Intent) {
-        val runId = intent.getLongExtra("batteryRunId", -1L)
-        val intervalMin = intent.getIntExtra("batteryIntervalMinutes", 10).coerceIn(1, 1440)
-        val target = intent.getIntExtra("batteryTargetPct", 20).coerceIn(0, 99)
-        if (runId < 0) { stopSelf(); return }
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel(CH, "TestLogger monitoring", NotificationManager.IMPORTANCE_LOW))
-        ServiceCompat.startForeground(this, 1, NotificationCompat.Builder(this, CH)
-            .setSmallIcon(android.R.drawable.ic_lock_idle_charging)
-            .setContentTitle("TestLogger battery drain test")
-            .setContentText("Sampling every $intervalMin min • stop at $target% • screen may stay off")
-            .setOngoing(true).build(), android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        try {
-            val pm = getSystemService(PowerManager::class.java)
-            wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TestLogger:BatterySampling").apply {
-                setReferenceCounted(false); acquire(12 * 60 * 60 * 1000L)
-            }
-        } catch (_: Exception) { }
-        job?.cancel()
-        job = scope.launch {
-            val dao = Db.get(applicationContext).dao()
-            while (isActive) {
-                val run = dao.batteryRun(runId) ?: break
-                if (run.status != "RUNNING") break
-                val b = readBattery(applicationContext)
-                dao.insertBatterySample(BatterySample(runId = runId, time = System.currentTimeMillis(), batteryPct = b.pct, tempC = b.tempC, charging = b.charging))
-                if (b.pct <= target) {
-                    dao.updateBatteryRun(run.copy(endTime = System.currentTimeMillis(), endCharging = b.charging, status = "TARGET_REACHED"))
-                    nm.notify(3, NotificationCompat.Builder(this@MonitorService, CH_ALERT)
-                        .setSmallIcon(android.R.drawable.ic_lock_idle_charging).setContentTitle("Battery test completed")
-                        .setContentText("Target reached: ${b.pct}% (target $target%)").setAutoCancel(true).build())
-                    break
-                }
-                delay(intervalMin * 60_000L)
-            }
-            releaseWakeLock(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
-        }
     }
 
     private fun releaseWakeLock() {

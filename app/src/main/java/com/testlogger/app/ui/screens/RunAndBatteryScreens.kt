@@ -1,5 +1,6 @@
 package com.testlogger.app.ui.screens
 
+import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
@@ -19,10 +20,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.VolumeOff
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -42,7 +46,9 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -278,14 +284,14 @@ fun RunScreen(contentPadding: PaddingValues = PaddingValues()) {
         // Live Telemetry Strip
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             LiquidGlassMetricTile(
                 label = "Battery",
                 value = "${batt.pct}%",
                 icon = Icons.Outlined.BatteryStd,
                 accent = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(0.84f)
             )
             val tempHot = Prefs.alertOn(ctx) && (batt.tempC ?: 0f) >= Prefs.alertLimit(ctx)
             LiquidGlassMetricTile(
@@ -293,14 +299,15 @@ fun RunScreen(contentPadding: PaddingValues = PaddingValues()) {
                 value = "${format1(batt.tempC)} °C",
                 icon = Icons.Outlined.Thermostat,
                 accent = if (tempHot) glass.danger else MaterialTheme.colorScheme.secondary,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(0.98f)
             )
             LiquidGlassMetricTile(
                 label = "Power",
                 value = batt.charging,
                 icon = Icons.Outlined.Bolt,
                 accent = glass.positive,
-                modifier = Modifier.weight(1.15f)
+                useMono = false,
+                modifier = Modifier.weight(1.42f)
             )
         }
 
@@ -611,8 +618,10 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
     val glass = LocalGlassColors.current
     val dao = remember { Db.get(ctx).dao() }
     val runs by dao.batteryRuns().collectAsState(emptyList())
-    val activeRun = runs.firstOrNull { it.status == "RUNNING" }
+    val activeRun by dao.activeBatteryRunFlow().collectAsState(null)
+    val diagnostics by BatteryDiagnostics.state.collectAsState()
 
+    var testType by remember { mutableStateOf(BatteryTestType.DISCHARGING) }
     var name by remember { mutableStateOf("Idle battery discharging") }
     var samplingMode by remember { mutableStateOf(BatterySamplingMode.TIME) }
     var timeValueInput by remember { mutableStateOf("10") }
@@ -621,6 +630,16 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
     var dropStepInput by remember { mutableStateOf("1") }
     var target by remember { mutableStateOf("20") }
     var selectedId by remember { mutableStateOf<Long?>(null) }
+    var beepOnSample by remember { mutableStateOf(Prefs.batteryBeepOn(ctx)) }
+    var strictWakeLock by remember { mutableStateOf(Prefs.batteryStrictWakeLock(ctx)) }
+
+    LaunchedEffect(Unit) {
+        BatteryDiagnostics.hydrate(ctx)
+    }
+
+    // Observe active test's samples independently from any history item the user inspects
+    val activeSamplesFlow = remember(activeRun?.id) { activeRun?.let { dao.batterySamples(it.id) } }
+    val activeSamples = activeSamplesFlow?.collectAsState(emptyList<BatterySample>())?.value ?: emptyList()
 
     val selected = runs.firstOrNull { it.id == selectedId } ?: activeRun ?: runs.firstOrNull()
     val samplesFlow = remember(selected?.id) { selected?.let { dao.batterySamples(it.id) } }
@@ -631,7 +650,7 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
     DisposableEffect(ctx) {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
-                current = parseBatteryIntent(intent)
+                current = parseBatteryIntent(intent, ctx.applicationContext)
             }
         }
         ContextCompat.registerReceiver(
@@ -645,22 +664,39 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
         }
     }
 
-    // Re-check battery optimization exemption and exact-alarm permission whenever returning from Settings
+    // Re-check battery optimization exemption, exact alarms, and notification readiness on resume
     var isBatteryOptIgnored by remember { mutableStateOf(BatteryPowerHelper.isIgnoringBatteryOptimizations(ctx)) }
     var canExactAlarms by remember { mutableStateOf(BatteryPowerHelper.canScheduleExactAlarms(ctx)) }
+    var notificationsAllowed by remember { mutableStateOf(BatteryPowerHelper.areNotificationsAllowed(ctx)) }
+    val notificationPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        notificationsAllowed = granted || BatteryPowerHelper.areNotificationsAllowed(ctx)
+        if (!notificationsAllowed) {
+            BatteryPowerHelper.openNotificationSettings(ctx)
+        }
+    }
     DisposableEffect(lifecycleOwner, ctx) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 isBatteryOptIgnored = BatteryPowerHelper.isIgnoringBatteryOptimizations(ctx)
                 canExactAlarms = BatteryPowerHelper.canScheduleExactAlarms(ctx)
+                notificationsAllowed = BatteryPowerHelper.areNotificationsAllowed(ctx)
                 current = readBattery(ctx)
+                beepOnSample = Prefs.batteryBeepOn(ctx)
+                strictWakeLock = Prefs.batteryStrictWakeLock(ctx)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Live elapsed clock while a test is actively running
+    // Auto-select the active run so the live chart and table observe it automatically
+    LaunchedEffect(activeRun?.id) {
+        activeRun?.id?.let { selectedId = it }
+    }
+
+    // Live elapsed & countdown clock while a test is actively running
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(activeRun?.id) {
         if (activeRun != null) {
@@ -694,6 +730,9 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
         else -> "Minutes"
     }
 
+    val displayedTestType = activeRun?.testType ?: testType
+    val isChargingMode = displayedTestType == BatteryTestType.CHARGING
+
     val ruleSummary = when {
         samplingMode == BatterySamplingMode.TIME && timeValid -> {
             val v = parsedTimeValue!!
@@ -704,17 +743,46 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
             }
             "Logs a sample every $v $label"
         }
-        samplingMode == BatterySamplingMode.PERCENT_DROP && dropValid ->
-            "Logs a sample on every ${parsedDropStep!!}% battery drop"
+        samplingMode == BatterySamplingMode.PERCENT_DROP && dropValid -> {
+            val verb = if (isChargingMode) "gain" else "drop"
+            "Logs a sample on every ${parsedDropStep!!}% battery $verb"
+        }
         else -> null
     }
 
     val targetInt = target.toIntOrNull()
-    val canStart = targetInt != null &&
-        targetInt in 0..99 &&
-        current.pct > targetInt &&
+    val targetInRange = if (isChargingMode) {
+        targetInt != null && targetInt in 1..100
+    } else {
+        targetInt != null && targetInt in 0..99
+    }
+    val targetConditionMet = if (isChargingMode) {
+        targetInt != null && current.pct < targetInt
+    } else {
+        targetInt != null && current.pct > targetInt
+    }
+    val canStart = targetInRange &&
+        targetConditionMet &&
         name.isNotBlank() &&
         samplingValid
+
+    val lowerChargeState = current.charging.lowercase()
+    val isChargerPluggedIn = (lowerChargeState.contains("charging") && !lowerChargeState.contains("not charging")) ||
+        lowerChargeState.contains("full")
+
+    fun switchTestType(newType: String) {
+        if (testType == newType) return
+        val wasDefaultDischarging = name.isBlank() || name == "Idle battery discharging"
+        val wasDefaultCharging = name.isBlank() || name == "Battery charging test"
+        testType = newType
+        if (newType == BatteryTestType.CHARGING) {
+            if (wasDefaultDischarging) name = "Battery charging test"
+            if (target == "20" || target.isBlank()) target = "100"
+        } else {
+            if (wasDefaultCharging) name = "Idle battery discharging"
+            if (target == "100" || target.isBlank()) target = "20"
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -728,85 +796,131 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
             ),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // Top Card: Battery Discharging Test + Live Status Cards
+        // Top Card: Battery Test Mode Switcher + Live Status Cards
         LiquidGlassCard {
             LiquidGlassSectionHeader(
-                title = "Battery Discharging Test",
-                subtitle = "Records battery %, timestamp, temperature & charging state while discharging",
-                icon = Icons.Outlined.BatterySaver
+                title = if (isChargingMode) "Battery Charging Test" else "Battery Discharging Test",
+                subtitle = if (isChargingMode) {
+                    "Records battery %, timestamp, temperature & charging state while charging"
+                } else {
+                    "Records battery %, timestamp, temperature & charging state while discharging"
+                },
+                icon = if (isChargingMode) Icons.Outlined.BatteryChargingFull else Icons.Outlined.BatterySaver
             )
+            Spacer(Modifier.height(12.dp))
+
+            // Clean 2-Option Segmented Toggle: Discharging | Charging
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(glass.inputFill)
+                    .border(1.dp, glass.inputBorder, RoundedCornerShape(18.dp))
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                val dischargeSelected = !isChargingMode
+                val dischargeAccent = MaterialTheme.colorScheme.primary
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (dischargeSelected) glass.chipSelectedFill else Color.Transparent)
+                        .border(
+                            1.dp,
+                            if (dischargeSelected) dischargeAccent.copy(alpha = 0.65f) else Color.Transparent,
+                            RoundedCornerShape(14.dp)
+                        )
+                        .clickable(enabled = activeRun == null) { switchTestType(BatteryTestType.DISCHARGING) }
+                        .testTag("battery_mode_discharging")
+                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.BatterySaver,
+                        contentDescription = null,
+                        tint = if (dischargeSelected) dischargeAccent else glass.subtleText,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Discharging",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (dischargeSelected) dischargeAccent else MaterialTheme.colorScheme.onSurface
+                    )
+                }
+
+                val chargeSelected = isChargingMode
+                val chargeAccent = glass.positive
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                            if (chargeSelected) chargeAccent.copy(alpha = if (glass.isDark) 0.22f else 0.14f)
+                            else Color.Transparent
+                        )
+                        .border(
+                            1.dp,
+                            if (chargeSelected) chargeAccent.copy(alpha = 0.65f) else Color.Transparent,
+                            RoundedCornerShape(14.dp)
+                        )
+                        .clickable(enabled = activeRun == null) { switchTestType(BatteryTestType.CHARGING) }
+                        .testTag("battery_mode_charging")
+                        .padding(horizontal = 10.dp, vertical = 9.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Bolt,
+                        contentDescription = null,
+                        tint = if (chargeSelected) chargeAccent else glass.subtleText,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "Charging",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (chargeSelected) chargeAccent else MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+
             Spacer(Modifier.height(12.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 LiquidGlassMetricTile(
                     label = "Current",
                     value = "${current.pct}%",
                     icon = Icons.Outlined.BatteryStd,
                     accent = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(0.84f)
                 )
                 LiquidGlassMetricTile(
                     label = "Temp",
                     value = "${format1(current.tempC)} °C",
                     icon = Icons.Outlined.Thermostat,
                     accent = MaterialTheme.colorScheme.secondary,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(0.98f)
                 )
                 LiquidGlassMetricTile(
                     label = "State",
                     value = current.charging,
                     icon = Icons.Outlined.Power,
                     accent = glass.positive,
-                    modifier = Modifier.weight(1.1f)
+                    useMono = false,
+                    modifier = Modifier.weight(1.42f)
                 )
             }
         }
 
-        // Non-blocking Battery Optimization Exemption guidance banner
-        if (!isBatteryOptIgnored) {
-            LiquidGlassCard(
-                accentTint = glass.warning,
-                contentPadding = PaddingValues(14.dp),
-                modifier = Modifier.testTag("battery_opt_banner")
-            ) {
-                Row(
-                    verticalAlignment = Alignment.Top,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.BatteryAlert,
-                        contentDescription = "Battery optimization notice",
-                        tint = glass.warning,
-                        modifier = Modifier.padding(top = 2.dp)
-                    )
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = "Battery optimization is active",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = "Exclude TTL from battery optimization so OEM power managers do not suspend screen-off logging.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = glass.subtleText
-                        )
-                        LiquidGlassOutlinedButton(
-                            text = "Disable Battery Optimization",
-                            icon = Icons.Outlined.Settings,
-                            onClick = { BatteryPowerHelper.openBatteryOptimizationSettings(ctx) },
-                            modifier = Modifier.testTag("open_battery_opt_button")
-                        )
-                    }
-                }
-            }
-        }
-
         if (activeRun == null) {
-            if (current.charging.lowercase().contains("charging") &&
-                !current.charging.lowercase().contains("not charging")
-            ) {
+            if (!isChargingMode && isChargerPluggedIn) {
                 LiquidGlassCard(
                     accentTint = glass.danger,
                     contentPadding = PaddingValues(12.dp)
@@ -820,6 +934,24 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
                             "Device appears to be charging. Disconnect the charger for an accurate discharging test.",
                             color = glass.danger,
                             style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            } else if (isChargingMode && !isChargerPluggedIn) {
+                LiquidGlassCard(
+                    accentTint = glass.warning,
+                    contentPadding = PaddingValues(12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Outlined.Power, contentDescription = null, tint = glass.warning)
+                        Text(
+                            "Connect charger to start charging test",
+                            color = glass.warning,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Medium
                         )
                     }
                 }
@@ -902,14 +1034,14 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
-                                imageVector = Icons.Outlined.TrendingDown,
+                                imageVector = if (isChargingMode) Icons.Outlined.TrendingUp else Icons.Outlined.TrendingDown,
                                 contentDescription = null,
                                 tint = dropTint,
                                 modifier = Modifier.size(17.dp)
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "% Drop",
+                                text = if (isChargingMode) "% Gain" else "% Drop",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = if (isDropMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                             )
@@ -1051,9 +1183,9 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
                         LiquidGlassTextField(
                             value = dropStepInput,
                             onValueChange = { dropStepInput = it.filter(Char::isDigit).take(2) },
-                            label = "Battery drop step (%)",
+                            label = if (isChargingMode) "Battery gain step (%)" else "Battery drop step (%)",
                             placeholder = "1–50",
-                            leadingIcon = Icons.Outlined.TrendingDown,
+                            leadingIcon = if (isChargingMode) Icons.Outlined.TrendingUp else Icons.Outlined.TrendingDown,
                             isError = !dropValid,
                             supportingText = if (!dropValid) "Enter a whole number between 1 and 50" else null,
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -1097,14 +1229,50 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
                         value = target,
                         onValueChange = { target = it.filter(Char::isDigit).take(3) },
                         label = "Stop when battery reaches (%)",
-                        supportingText = "Enter 0–99; test stops automatically at or below this level",
+                        supportingText = if (isChargingMode) {
+                            "Enter 1–100; test stops automatically at or above this level"
+                        } else {
+                            "Enter 0–99; test stops automatically at or below this level"
+                        },
                         leadingIcon = Icons.Outlined.Flag,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.testTag("battery_target_input")
                     )
 
+                    StrictWakeLockToggleRow(
+                        enabled = strictWakeLock,
+                        onCheckedChange = { checked ->
+                            strictWakeLock = checked
+                            Prefs.setBatteryStrictWakeLock(ctx, checked)
+                            BatteryLogger.notifySettingsChanged(ctx)
+                        }
+                    )
+
+                    SampleBeepToggleRow(
+                        enabled = beepOnSample,
+                        onCheckedChange = { checked ->
+                            beepOnSample = checked
+                            Prefs.setBatteryBeepOn(ctx, checked)
+                        }
+                    )
+
+                    PreTestReadinessBanner(
+                        batteryOptExempt = isBatteryOptIgnored,
+                        exactAlarmsAllowed = canExactAlarms,
+                        notificationsAllowed = notificationsAllowed,
+                        onFixBatteryOpt = { BatteryPowerHelper.openBatteryOptimizationSettings(ctx) },
+                        onFixExactAlarms = { BatteryPowerHelper.openExactAlarmSettings(ctx) },
+                        onFixNotifications = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            } else {
+                                BatteryPowerHelper.openNotificationSettings(ctx)
+                            }
+                        }
+                    )
+
                     LiquidGlassPrimaryButton(
-                        text = "START SCREEN-OFF DISCHARGING TEST",
+                        text = if (isChargingMode) "START SCREEN-OFF CHARGING TEST" else "START SCREEN-OFF DISCHARGING TEST",
                         icon = Icons.Filled.PlayArrow,
                         enabled = canStart,
                         modifier = Modifier.testTag("start_battery_test_button"),
@@ -1116,61 +1284,323 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
                                 parsedDropStep ?: return@LiquidGlassPrimaryButton
                             }
                             val sUnit = if (samplingMode == BatterySamplingMode.TIME) timeUnit else BatteryTimeUnit.PERCENT
-                            BatteryLogger.start(ctx, name, samplingMode, sVal, sUnit, t)
+                            BatteryLogger.start(ctx, name, samplingMode, sVal, sUnit, t, testType)
                         }
                     )
 
-                    if (targetInt != null && current.pct <= targetInt) {
+                    if (targetInt != null && !targetConditionMet) {
                         Text(
-                            "Current battery is already at or below the selected target.",
+                            text = if (isChargingMode) {
+                                "Current battery is already at or above the selected target."
+                            } else {
+                                "Current battery is already at or below the selected target."
+                            },
                             color = glass.danger,
                             style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+
+                    diagnostics.errorMessage?.let { errMsg ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(glass.danger.copy(alpha = 0.14f))
+                                .border(1.dp, glass.danger.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                                .testTag("battery_start_error_banner"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.ErrorOutline,
+                                contentDescription = "Error",
+                                tint = glass.danger,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = errMsg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = glass.danger,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    if (diagnostics.eventLogs.isNotEmpty()) {
+                        ExpandableDiagnosticLogPanel(
+                            logs = diagnostics.eventLogs,
+                            onClear = { BatteryDiagnostics.clearLogs(ctx) }
                         )
                     }
                 }
             }
         } else {
-            val elapsedSec = ((nowMs - activeRun.startTime).coerceAtLeast(0L)) / 1000L
+            val active = activeRun!!
+            val elapsedSec = ((nowMs - active.startTime).coerceAtLeast(0L)) / 1000L
             val elapsedFormatted = "%02d:%02d:%02d".format(elapsedSec / 3600, (elapsedSec % 3600) / 60, elapsedSec % 60)
-            LiquidGlassCard(accentTint = MaterialTheme.colorScheme.primary) {
+            val hmsFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+            val lastSampleTime = activeSamples.lastOrNull()?.time ?: diagnostics.lastSampleTimeMs
+            val lastSampleTimeText = lastSampleTime?.let { hmsFmt.format(Date(it)) } ?: "Pending…"
+            val nextScheduledText = if (active.samplingMode == BatterySamplingMode.TIME) {
+                val nextWall = diagnostics.nextScheduledTimeMs
+                    ?: lastSampleTime?.plus(active.intervalSeconds() * 1000L)
+                if (nextWall != null) {
+                    val remSec = ((nextWall - nowMs) / 1000L).coerceAtLeast(0L)
+                    val countdown = when {
+                        remSec <= 0L -> "due now"
+                        remSec < 60L -> "in ${remSec}s"
+                        remSec < 3600L -> "in ${remSec / 60}m ${remSec % 60}s"
+                        else -> "in ${remSec / 3600}h ${(remSec % 3600) / 60}m"
+                    }
+                    "${hmsFmt.format(Date(nextWall))} ($countdown)"
+                } else {
+                    "Scheduling…"
+                }
+            } else if (active.isChargingTest()) {
+                val nextTriggerPct = (active.lastLoggedPct + active.samplingValue.coerceAtLeast(1))
+                    .coerceAtMost(active.targetPct)
+                "At ≥ $nextTriggerPct% (next ${active.samplingValue}% gain)"
+            } else {
+                val nextTriggerPct = (active.lastLoggedPct - active.samplingValue.coerceAtLeast(1))
+                    .coerceAtLeast(active.targetPct)
+                "At ≤ $nextTriggerPct% (next ${active.samplingValue}% drop)"
+            }
+            val serviceStatusColor = when {
+                diagnostics.errorMessage != null -> glass.danger
+                diagnostics.serviceRunning -> glass.positive
+                else -> glass.warning
+            }
+            val serviceStatusText = when {
+                diagnostics.errorMessage != null -> diagnostics.statusLabel
+                diagnostics.serviceRunning -> "Running (Foreground)"
+                else -> diagnostics.statusLabel
+            }
+
+            LiquidGlassCard(accentTint = if (active.isChargingTest()) glass.positive else MaterialTheme.colorScheme.primary) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     LiquidGlassStatusPill(
-                        text = "LOGGING IN PROGRESS",
-                        color = glass.positive,
+                        text = if (active.isChargingTest()) "CHARGING" else "DISCHARGING",
+                        color = if (active.isChargingTest()) glass.positive else MaterialTheme.colorScheme.primary,
                         icon = Icons.Filled.FiberManualRecord
                     )
                     LiquidGlassStatusPill(
-                        text = activeRun.samplingSummary(),
+                        text = active.samplingSummary(),
                         color = MaterialTheme.colorScheme.primary
                     )
                 }
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = activeRun.name,
+                    text = active.name,
                     style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = "Start ${activeRun.startPct}%  →  Current ${current.pct}%  →  Target ${activeRun.targetPct}%",
+                    text = "Start ${active.startPct}%  →  Current ${current.pct}%  →  Target ${active.targetPct}%",
                     fontFamily = MonoFontFamily,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Elapsed: $elapsedFormatted • Samples: ${samples.size} • Last logged: ${activeRun.lastLoggedPct}%",
+                    text = "Elapsed: $elapsedFormatted • Last logged: ${active.lastLoggedPct}%",
                     fontFamily = MonoFontFamily,
                     style = MaterialTheme.typography.bodySmall,
                     color = glass.subtleText
                 )
+
+                // On-Screen Diagnostic Status Bar
+                Spacer(Modifier.height(12.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(glass.inputFill)
+                        .border(1.dp, glass.inputBorder, RoundedCornerShape(16.dp))
+                        .padding(12.dp)
+                        .testTag("battery_diagnostic_status_bar"),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.MonitorHeart,
+                                contentDescription = "Service diagnostics",
+                                tint = serviceStatusColor,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "Live Diagnostics",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        LiquidGlassStatusPill(
+                            text = serviceStatusText,
+                            color = serviceStatusColor,
+                            icon = if (diagnostics.serviceRunning) Icons.Filled.FiberManualRecord else Icons.Outlined.Sync
+                        )
+                    }
+
+                    HorizontalDivider(color = glass.inputBorder.copy(alpha = 0.6f))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Samples Collected",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = glass.subtleText
+                            )
+                            Text(
+                                text = "${activeSamples.size}",
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.testTag("diag_samples_collected")
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Last Sample Time",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = glass.subtleText
+                            )
+                            Text(
+                                text = lastSampleTimeText,
+                                fontFamily = MonoFontFamily,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.testTag("diag_last_sample_time")
+                            )
+                        }
+                    }
+
+                    Column {
+                        Text(
+                            text = "Next Scheduled Sample",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = glass.subtleText
+                        )
+                        Text(
+                            text = nextScheduledText,
+                            fontFamily = MonoFontFamily,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.testTag("diag_next_sample_time")
+                        )
+                    }
+
+                    diagnostics.warningMessage?.let { warn ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(glass.warning.copy(alpha = 0.14f))
+                                .border(1.dp, glass.warning.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.WarningAmber,
+                                contentDescription = "Warning",
+                                tint = glass.warning,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = warn,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (diagnostics.usingFallbackAlarm) {
+                                LiquidGlassTextButton(
+                                    text = "Allow",
+                                    contentColor = glass.warning,
+                                    onClick = { BatteryPowerHelper.openExactAlarmSettings(ctx) }
+                                )
+                            }
+                        }
+                    }
+
+                    diagnostics.errorMessage?.let { err ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(glass.danger.copy(alpha = 0.14f))
+                                .border(1.dp, glass.danger.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.ErrorOutline,
+                                contentDescription = "Error",
+                                tint = glass.danger,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = glass.danger,
+                                modifier = Modifier.weight(1f)
+                            )
+                            LiquidGlassTextButton(
+                                text = "Retry",
+                                contentColor = glass.danger,
+                                onClick = { BatteryLogger.resume(ctx, active.id) }
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                StrictWakeLockToggleRow(
+                    enabled = strictWakeLock,
+                    onCheckedChange = { checked ->
+                        strictWakeLock = checked
+                        Prefs.setBatteryStrictWakeLock(ctx, checked)
+                        BatteryLogger.notifySettingsChanged(ctx)
+                    }
+                )
+
+                Spacer(Modifier.height(8.dp))
+                SampleBeepToggleRow(
+                    enabled = beepOnSample,
+                    onCheckedChange = { checked ->
+                        beepOnSample = checked
+                        Prefs.setBatteryBeepOn(ctx, checked)
+                    }
+                )
+
+                Spacer(Modifier.height(8.dp))
+                ExpandableDiagnosticLogPanel(
+                    logs = diagnostics.eventLogs,
+                    onClear = { BatteryDiagnostics.clearLogs(ctx) }
+                )
+
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    text = "Foreground service is active for screen-off capture. Use the notification or button below to stop early.",
+                    text = "Doze-exempt AlarmClock + 60s Watchdog active. Use the notification or button below to stop early.",
                     style = MaterialTheme.typography.bodySmall,
                     color = glass.subtleText
                 )
@@ -1223,12 +1653,12 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
                     )
                     Column {
                         Text(
-                            text = "No battery discharging tests saved yet",
+                            text = "No battery tests saved yet",
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            "Start a discharging test above to track battery percentage curves over time.",
+                            "Start a charging or discharging test above to track battery percentage curves over time.",
                             style = MaterialTheme.typography.bodySmall,
                             color = glass.subtleText
                         )
@@ -1239,25 +1669,39 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
 
         runs.forEach { r ->
             val isSel = selected?.id == r.id
+            val runIsCharging = r.isChargingTest()
             LiquidGlassCard(
-                accentTint = if (isSel) MaterialTheme.colorScheme.primary else null,
+                accentTint = if (isSel) (if (runIsCharging) glass.positive else MaterialTheme.colorScheme.primary) else null,
                 onClick = { selectedId = r.id },
                 contentPadding = PaddingValues(14.dp),
                 modifier = Modifier.testTag("battery_run_card_${r.id}")
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = r.name,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = r.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            LiquidGlassStatusPill(
+                                text = if (runIsCharging) "Charging" else "Discharging",
+                                color = if (runIsCharging) glass.positive else MaterialTheme.colorScheme.primary
+                            )
+                        }
                         Text(
                             "${dfmt.format(Date(r.startTime))} • ${r.status}",
                             style = MaterialTheme.typography.bodySmall,
                             color = glass.subtleText
                         )
                     }
+                    Spacer(Modifier.width(8.dp))
                     LiquidGlassFilterChip(
                         selected = isSel,
                         onClick = { selectedId = r.id },
@@ -1290,6 +1734,8 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
 
         selected?.let { r ->
             val runSamples = if (selected.id == r.id) samples else emptyList()
+            val summary = computeBatteryRunSummary(r, runSamples)
+            val runIsCharging = r.isChargingTest()
             val timePattern = if (r.samplingUnit == BatteryTimeUnit.SECONDS || r.samplingMode == BatterySamplingMode.PERCENT_DROP) {
                 "dd MMM HH:mm:ss"
             } else {
@@ -1297,12 +1743,79 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
             }
             val rowFmt = remember(timePattern) { SimpleDateFormat(timePattern, Locale.getDefault()) }
 
+            val deltaBadgeText = if (runIsCharging) "+${summary.deltaPct}% gained" else "-${summary.deltaPct}% drained"
+            val paceText = summary.paceMinPerPct?.let {
+                String.format(Locale.US, "%.1f min / 1%%", it)
+            } ?: "${summary.sampleCount} samples"
+
             LiquidGlassCard {
-                LiquidGlassSectionHeader(
-                    title = "Report: ${r.name}",
-                    subtitle = "${r.samplingSummary()} • Status: ${r.status} • Total drain: ${r.startPct - (runSamples.lastOrNull()?.batteryPct ?: r.startPct)}% • Duration: ${((runSamples.lastOrNull()?.time ?: r.startTime) - r.startTime).coerceAtLeast(0) / 60000} min",
-                    icon = Icons.Outlined.ShowChart
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        LiquidGlassSectionHeader(
+                            title = "Report: ${r.name}",
+                            subtitle = "${r.samplingSummary()} • Status: ${r.status}",
+                            icon = Icons.Outlined.ShowChart
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    LiquidGlassStatusPill(
+                        text = if (runIsCharging) "Charging" else "Discharging",
+                        color = if (runIsCharging) glass.positive else MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                // Compact Summary Metrics Strip (Progress, Total Time & Pace, Avg Temp, Peak Temp)
+                Spacer(Modifier.height(12.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("battery_report_summary_strip"),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        BatterySummaryTile(
+                            label = "Progress",
+                            value = "${summary.startPct}% → ${summary.endPct}%",
+                            subtext = deltaBadgeText,
+                            accent = if (runIsCharging) glass.positive else MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        BatterySummaryTile(
+                            label = "Total Time",
+                            value = summary.durationFormatted,
+                            subtext = paceText,
+                            accent = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        BatterySummaryTile(
+                            label = "Avg Temp",
+                            value = summary.avgTempC?.let { "${format1(it)} °C" } ?: "–",
+                            subtext = "${summary.sampleCount} samples",
+                            accent = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        BatterySummaryTile(
+                            label = "Peak Temp",
+                            value = summary.peakTempC?.let { "${format1(it)} °C" } ?: "–",
+                            subtext = "Max recorded",
+                            accent = glass.warning,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+
                 Spacer(Modifier.height(12.dp))
                 BatteryPercentChart(runSamples)
                 if (runSamples.isNotEmpty()) {
@@ -1348,6 +1861,388 @@ fun BatteryDrainScreen(contentPadding: PaddingValues = PaddingValues()) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun BatterySummaryTile(
+    label: String,
+    value: String,
+    subtext: String,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    val glass = LocalGlassColors.current
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(glass.inputFill)
+            .border(1.dp, accent.copy(alpha = if (glass.isDark) 0.34f else 0.24f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = glass.subtleText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = value,
+            fontFamily = MonoFontFamily,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = subtext,
+            style = MaterialTheme.typography.labelSmall,
+            color = accent,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun StrictWakeLockToggleRow(
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val glass = LocalGlassColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(glass.inputFill)
+            .border(1.dp, glass.inputBorder, RoundedCornerShape(16.dp))
+            .clickable { onCheckedChange(!enabled) }
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .testTag("strict_wakelock_row"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            Icon(
+                imageVector = if (enabled) Icons.Outlined.LockClock else Icons.Outlined.Bedtime,
+                contentDescription = if (enabled) "Strict WakeLock enabled" else "Strict WakeLock disabled",
+                tint = if (enabled) MaterialTheme.colorScheme.primary else glass.subtleText
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Prevent Deep Sleep (Strict WakeLock)",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "Holds CPU wake lock + 60s watchdog so locked-screen samples are never missed",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = glass.subtleText
+                )
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        LiquidGlassSwitch(
+            checked = enabled,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.testTag("strict_wakelock_switch")
+        )
+    }
+}
+
+@Composable
+private fun PreTestReadinessBanner(
+    batteryOptExempt: Boolean,
+    exactAlarmsAllowed: Boolean,
+    notificationsAllowed: Boolean,
+    onFixBatteryOpt: () -> Unit,
+    onFixExactAlarms: () -> Unit,
+    onFixNotifications: () -> Unit
+) {
+    val glass = LocalGlassColors.current
+    val allReady = batteryOptExempt && exactAlarmsAllowed && notificationsAllowed
+    val accent = if (allReady) glass.positive else glass.warning
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(accent.copy(alpha = if (glass.isDark) 0.12f else 0.08f))
+            .border(1.dp, accent.copy(alpha = if (glass.isDark) 0.36f else 0.28f), RoundedCornerShape(16.dp))
+            .padding(12.dp)
+            .testTag("pre_test_readiness_banner"),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = if (allReady) Icons.Outlined.VerifiedUser else Icons.Outlined.HealthAndSafety,
+                    contentDescription = "Pre-test readiness",
+                    tint = accent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = if (allReady) "Deep-Doze Readiness: All Clear" else "Pre-Test Readiness (Tap to fix)",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            ReadinessPillRow(
+                label = "Battery Optimization Exempt",
+                isReady = batteryOptExempt,
+                actionLabel = "Exempt",
+                onClick = onFixBatteryOpt,
+                tag = "readiness_battery_opt"
+            )
+            ReadinessPillRow(
+                label = "Exact Alarms Allowed",
+                isReady = exactAlarmsAllowed,
+                actionLabel = "Allow",
+                onClick = onFixExactAlarms,
+                tag = "readiness_exact_alarms"
+            )
+            ReadinessPillRow(
+                label = "Notifications Allowed",
+                isReady = notificationsAllowed,
+                actionLabel = "Allow",
+                onClick = onFixNotifications,
+                tag = "readiness_notifications"
+            )
+        }
+    }
+}
+
+@Composable
+private fun ReadinessPillRow(
+    label: String,
+    isReady: Boolean,
+    actionLabel: String,
+    onClick: () -> Unit,
+    tag: String
+) {
+    val glass = LocalGlassColors.current
+    val pillColor = if (isReady) glass.positive else glass.warning
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(12.dp))
+            .background(glass.inputFill)
+            .border(1.dp, pillColor.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 7.dp)
+            .testTag(tag),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            Icon(
+                imageVector = if (isReady) Icons.Filled.CheckCircle else Icons.Outlined.WarningAmber,
+                contentDescription = if (isReady) "$label granted" else "$label required",
+                tint = pillColor,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Box(
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(pillColor.copy(alpha = if (glass.isDark) 0.22f else 0.14f))
+                .padding(horizontal = 9.dp, vertical = 3.dp)
+        ) {
+            Text(
+                text = if (isReady) "OK" else actionLabel,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = pillColor
+            )
+        }
+    }
+}
+
+@Composable
+private fun ExpandableDiagnosticLogPanel(
+    logs: List<String>,
+    onClear: () -> Unit
+) {
+    val glass = LocalGlassColors.current
+    var expanded by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(glass.inputFill)
+            .border(1.dp, glass.inputBorder, RoundedCornerShape(16.dp))
+            .testTag("diagnostic_log_panel")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .minimumInteractiveComponentSize()
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Terminal,
+                    contentDescription = "Log status",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Log Status (${logs.size})",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = logs.lastOrNull() ?: "Waiting for service events…",
+                        fontFamily = MonoFontFamily,
+                        fontSize = 11.sp,
+                        color = glass.subtleText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Icon(
+                imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                contentDescription = if (expanded) "Collapse log" else "Expand log",
+                tint = glass.subtleText
+            )
+        }
+
+        if (expanded) {
+            HorizontalDivider(color = glass.inputBorder.copy(alpha = 0.6f))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (logs.isEmpty()) {
+                    Text(
+                        text = "No internal service events recorded yet.",
+                        fontFamily = MonoFontFamily,
+                        fontSize = 11.sp,
+                        color = glass.subtleText
+                    )
+                } else {
+                    logs.asReversed().take(25).forEach { line ->
+                        val isError = line.contains("ERROR:", ignoreCase = true) || line.contains("denied", ignoreCase = true)
+                        Text(
+                            text = line,
+                            fontFamily = MonoFontFamily,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                            color = if (isError) glass.warning else MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        LiquidGlassTextButton(
+                            text = "Clear log",
+                            contentColor = glass.subtleText,
+                            onClick = onClear
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SampleBeepToggleRow(
+    enabled: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val glass = LocalGlassColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(glass.inputFill)
+            .border(1.dp, glass.inputBorder, RoundedCornerShape(16.dp))
+            .clickable { onCheckedChange(!enabled) }
+            .padding(horizontal = 12.dp, vertical = 10.dp)
+            .testTag("beep_on_sample_row"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            Icon(
+                imageVector = if (enabled) {
+                    Icons.AutoMirrored.Outlined.VolumeUp
+                } else {
+                    Icons.AutoMirrored.Outlined.VolumeOff
+                },
+                contentDescription = if (enabled) "Beep on sample enabled" else "Beep on sample disabled",
+                tint = if (enabled) MaterialTheme.colorScheme.primary else glass.subtleText
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "Beep on sample",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "Play a short beep each time a sample is logged",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = glass.subtleText
+                )
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        LiquidGlassSwitch(
+            checked = enabled,
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.testTag("beep_on_sample_switch")
+        )
     }
 }
 

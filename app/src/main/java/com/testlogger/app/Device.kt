@@ -31,25 +31,37 @@ import kotlin.coroutines.resume
 data class Batt(val pct: Int, val tempC: Float?, val charging: String)
 
 /** Parses level, scale, temperature, and charging state from an ACTION_BATTERY_CHANGED intent. */
-fun parseBatteryIntent(i: Intent?): Batt {
+fun parseBatteryIntent(i: Intent?, ctx: Context? = null): Batt {
     val level = i?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
     val scale = i?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-    val pct = if (level >= 0 && scale > 0) Math.round(level * 100f / scale) else -1
+    var pct = if (level >= 0 && scale > 0) Math.round(level * 100f / scale).coerceIn(0, 100) else -1
+    if (pct < 0 && ctx != null) {
+        val bm = ctx.getSystemService(BatteryManager::class.java)
+        val prop = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: Int.MIN_VALUE
+        if (prop in 0..100) pct = prop
+    }
     val raw = i?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE) ?: Int.MIN_VALUE
     val plugged = i?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
-    val charging = when (plugged) {
-        0 -> "Not charging"
-        BatteryManager.BATTERY_PLUGGED_AC -> "Charging (AC)"
-        BatteryManager.BATTERY_PLUGGED_USB -> "Charging (USB)"
-        BatteryManager.BATTERY_PLUGGED_WIRELESS -> "Charging (Wireless)"
-        else -> "Charging"
+    val status = i?.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
+        ?: BatteryManager.BATTERY_STATUS_UNKNOWN
+    val charging = when {
+        plugged == BatteryManager.BATTERY_PLUGGED_AC -> "Charging (AC)"
+        plugged == BatteryManager.BATTERY_PLUGGED_USB -> "Charging (USB)"
+        plugged == BatteryManager.BATTERY_PLUGGED_WIRELESS -> "Charging (Wireless)"
+        plugged != 0 -> "Charging"
+        status == BatteryManager.BATTERY_STATUS_CHARGING -> "Charging"
+        status == BatteryManager.BATTERY_STATUS_FULL -> "Full"
+        else -> "Not charging"
     }
     return Batt(pct, if (raw == Int.MIN_VALUE) null else raw / 10f, charging)
 }
 
-/** Works fully offline: reads the sticky battery broadcast. */
+/** Works fully offline: reads the sticky battery broadcast synchronously with BatteryManager fallback. */
 fun readBattery(ctx: Context): Batt =
-    parseBatteryIntent(ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)))
+    parseBatteryIntent(
+        ctx.applicationContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)),
+        ctx.applicationContext
+    )
 
 /** Best-effort extra sensors. Anything the phone blocks simply returns null. */
 object Sensors {

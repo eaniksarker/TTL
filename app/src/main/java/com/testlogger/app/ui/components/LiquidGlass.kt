@@ -28,6 +28,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,6 +46,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.testlogger.app.R
@@ -289,9 +293,13 @@ fun LiquidGlassMetricTile(
     value: String,
     icon: ImageVector,
     accent: Color = MaterialTheme.colorScheme.primary,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    valueFontSize: TextUnit = 13.5.sp,
+    useMono: Boolean = true
 ) {
     val glass = LocalGlassColors.current
+    var fittedFontSize by remember(value, valueFontSize) { mutableStateOf(valueFontSize) }
+
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(18.dp))
@@ -308,22 +316,22 @@ fun LiquidGlassMetricTile(
                 color = accent.copy(alpha = if (glass.isDark) 0.34f else 0.24f),
                 shape = RoundedCornerShape(18.dp)
             )
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Icon(
                 imageVector = icon,
                 contentDescription = null,
                 tint = accent,
-                modifier = Modifier.size(14.dp)
+                modifier = Modifier.size(13.dp)
             )
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
                 color = glass.subtleText,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -331,12 +339,20 @@ fun LiquidGlassMetricTile(
         }
         Text(
             text = value,
-            fontFamily = MonoFontFamily,
+            fontFamily = if (useMono) MonoFontFamily else MaterialTheme.typography.bodyMedium.fontFamily,
             fontWeight = FontWeight.SemiBold,
-            fontSize = 15.sp,
+            fontSize = fittedFontSize,
+            lineHeight = 18.sp,
+            letterSpacing = if (useMono) (-0.2).sp else (-0.1).sp,
             color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            softWrap = false,
+            overflow = TextOverflow.Clip,
+            onTextLayout = { result ->
+                if (result.didOverflowWidth && fittedFontSize.value > 10f) {
+                    fittedFontSize = (fittedFontSize.value - 0.75f).sp
+                }
+            }
         )
     }
 }

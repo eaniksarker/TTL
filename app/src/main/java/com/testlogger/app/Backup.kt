@@ -51,7 +51,8 @@ object Backup {
             .put("startPct", r.startPct).put("targetPct", r.targetPct).put("intervalMinutes", r.intervalMinutes)
             .put("status", r.status).put("startCharging", r.startCharging).put("endCharging", r.endCharging)
             .put("samplingMode", r.samplingMode).put("samplingValue", r.samplingValue)
-            .put("samplingUnit", r.samplingUnit).put("lastLoggedPct", r.lastLoggedPct) })
+            .put("samplingUnit", r.samplingUnit).put("lastLoggedPct", r.lastLoggedPct)
+            .put("testType", r.testType) })
         val batterySamples = JSONArray(dao.batteryRunsOnce().flatMap { r -> dao.batterySamplesOnce(r.id).map { sm -> JSONObject()
             .put("runId", r.id).put("time", sm.time).put("batteryPct", sm.batteryPct).put("tempC", sm.tempC).put("charging", sm.charging) } })
         val bugs = JSONArray(dao.bugsSnapshot().map { b -> JSONObject().put("title", b.title).put("module", b.module)
@@ -108,7 +109,8 @@ object Backup {
                     samplingMode = o.optString("samplingMode", BatterySamplingMode.TIME),
                     samplingValue = o.optInt("samplingValue", legacyInterval.coerceAtLeast(1)),
                     samplingUnit = o.optString("samplingUnit", BatteryTimeUnit.MINUTES),
-                    lastLoggedPct = o.optInt("lastLoggedPct", o.getInt("startPct"))))
+                    lastLoggedPct = o.optInt("lastLoggedPct", o.getInt("startPct")),
+                    testType = o.optString("testType", BatteryTestType.DISCHARGING)))
                 batteryIdMap[o.optLong("id", -1)] = newId
             }
         }

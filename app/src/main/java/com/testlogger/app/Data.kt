@@ -54,9 +54,14 @@ data class TempSample(
     val net: String? = null
 )
 
+object BatteryTestType {
+    const val DISCHARGING = "DISCHARGING"
+    const val CHARGING = "CHARGING"
+}
+
 object BatterySamplingMode {
     const val TIME = "TIME"
-    const val PERCENT_DROP = "PERCENT_DROP"
+    const val PERCENT_DROP = "PERCENT_DROP" // Represents % Drop in DISCHARGING mode and % Gain in CHARGING mode
 }
 
 object BatteryTimeUnit {
@@ -81,8 +86,11 @@ data class BatteryRun(
     val samplingMode: String = BatterySamplingMode.TIME,
     val samplingValue: Int = intervalMinutes,
     val samplingUnit: String = BatteryTimeUnit.MINUTES,
-    val lastLoggedPct: Int = startPct
+    val lastLoggedPct: Int = startPct,
+    val testType: String = BatteryTestType.DISCHARGING
 )
+
+fun BatteryRun.isChargingTest(): Boolean = testType == BatteryTestType.CHARGING
 
 fun BatteryRun.intervalSeconds(): Long {
     val v = samplingValue.coerceAtLeast(1).toLong()
@@ -94,7 +102,10 @@ fun BatteryRun.intervalSeconds(): Long {
 }
 
 fun BatteryRun.samplingSummary(): String = when (samplingMode) {
-    BatterySamplingMode.PERCENT_DROP -> "Every ${samplingValue.coerceAtLeast(1)}% drop"
+    BatterySamplingMode.PERCENT_DROP -> {
+        val verb = if (isChargingTest()) "gain" else "drop"
+        "Every ${samplingValue.coerceAtLeast(1)}% $verb"
+    }
     else -> {
         val v = samplingValue.coerceAtLeast(1)
         val unitLabel = when (samplingUnit) {
@@ -104,6 +115,53 @@ fun BatteryRun.samplingSummary(): String = when (samplingMode) {
         }
         "Every $v $unitLabel"
     }
+}
+
+data class BatteryRunSummary(
+    val startPct: Int,
+    val endPct: Int,
+    val deltaPct: Int,
+    val durationMs: Long,
+    val durationFormatted: String,
+    val avgTempC: Float?,
+    val peakTempC: Float?,
+    val paceMinPerPct: Double?,
+    val sampleCount: Int
+)
+
+fun formatDurationHms(durationMs: Long): String {
+    val totalSec = durationMs.coerceAtLeast(0L) / 1000L
+    return "%02d:%02d:%02d".format(totalSec / 3600L, (totalSec % 3600L) / 60L, totalSec % 60L)
+}
+
+fun computeBatteryRunSummary(run: BatteryRun, samples: List<BatterySample>): BatteryRunSummary {
+    val endPct = samples.lastOrNull()?.batteryPct ?: run.lastLoggedPct
+    val endTime = run.endTime ?: samples.lastOrNull()?.time ?: run.startTime
+    val durationMs = (endTime - run.startTime).coerceAtLeast(0L)
+    val deltaPct = if (run.isChargingTest()) {
+        (endPct - run.startPct).coerceAtLeast(0)
+    } else {
+        (run.startPct - endPct).coerceAtLeast(0)
+    }
+    val temps = samples.mapNotNull { it.tempC }
+    val avgTempC = if (temps.isNotEmpty()) temps.average().toFloat() else null
+    val peakTempC = temps.maxOrNull()
+    val paceMinPerPct = if (deltaPct > 0 && durationMs > 0L) {
+        (durationMs / 60_000.0) / deltaPct.toDouble()
+    } else {
+        null
+    }
+    return BatteryRunSummary(
+        startPct = run.startPct,
+        endPct = endPct,
+        deltaPct = deltaPct,
+        durationMs = durationMs,
+        durationFormatted = formatDurationHms(durationMs),
+        avgTempC = avgTempC,
+        peakTempC = peakTempC,
+        paceMinPerPct = paceMinPerPct,
+        sampleCount = samples.size
+    )
 }
 
 @Entity(indices = [Index(value = ["runId"])])
@@ -152,6 +210,7 @@ interface LogDao {
     @Query("SELECT * FROM BatteryRun ORDER BY startTime DESC") suspend fun batteryRunsOnce(): List<BatteryRun>
     @Query("SELECT * FROM BatteryRun WHERE id=:id") suspend fun batteryRun(id: Long): BatteryRun?
     @Query("SELECT * FROM BatteryRun WHERE status='RUNNING' ORDER BY startTime DESC LIMIT 1") suspend fun activeBatteryRun(): BatteryRun?
+    @Query("SELECT * FROM BatteryRun WHERE status='RUNNING' ORDER BY startTime DESC LIMIT 1") fun activeBatteryRunFlow(): Flow<BatteryRun?>
     @Query("SELECT * FROM BatterySample WHERE runId=:runId ORDER BY time") fun batterySamples(runId: Long): Flow<List<BatterySample>>
     @Query("SELECT * FROM BatterySample WHERE runId=:runId ORDER BY time") suspend fun batterySamplesOnce(runId: Long): List<BatterySample>
     @Query("SELECT * FROM BugReport ORDER BY createdAt DESC") fun bugs(): Flow<List<BugReport>>
@@ -175,7 +234,7 @@ interface LogDao {
     @Query("DELETE FROM TempSample WHERE testId=:id") suspend fun deleteSamples(id: Long)
 }
 
-@Database(entities = [TestCase::class, TempSample::class, Template::class, BatteryRun::class, BatterySample::class, BugReport::class], version = 6, exportSchema = false)
+@Database(entities = [TestCase::class, TempSample::class, Template::class, BatteryRun::class, BatterySample::class, BugReport::class], version = 7, exportSchema = false)
 abstract class AppDb : RoomDatabase() {
     abstract fun dao(): LogDao
 }
@@ -222,11 +281,17 @@ private val MIGRATION_5_6 = object : Migration(5, 6) {
     }
 }
 
+private val MIGRATION_6_7 = object : Migration(6, 7) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE BatteryRun ADD COLUMN testType TEXT NOT NULL DEFAULT 'DISCHARGING'")
+    }
+}
+
 object Db {
     @Volatile private var inst: AppDb? = null
     fun get(ctx: Context): AppDb = inst ?: synchronized(this) {
         inst ?: Room.databaseBuilder(ctx.applicationContext, AppDb::class.java, "testlogger.db")
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
             .build().also { inst = it }
     }
 }
